@@ -1,4 +1,5 @@
 ﻿// SPDX-FileCopyrightText: 2025 Frans van Dorsselaer
+// SPDX-FileCopyrightText: 2026 QSI Banking
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
@@ -12,7 +13,7 @@ sealed class CommandHandlersCli_Tests
 {
     static RegistryKey TestBaseKey = null!;
 
-    const string TestBaseKeyName = @"usbipd-win-tests-can-be-removed";
+    const string TestBaseKeyName = @"QSIUSBD-tests-can-be-removed";
 
     [ClassInitialize]
     public static void ClassInitialize(TestContext testContext)
@@ -38,13 +39,12 @@ sealed class CommandHandlersCli_Tests
 
         TestRegistryName = Guid.NewGuid().ToString("B");
         TestRegistry = TestBaseKey.CreateSubKey(TestRegistryName);
-        using var usbipdKey = TestRegistry.CreateSubKey(@"SOFTWARE\usbipd-win");
-        usbipdKey.SetValue("APPLICATIONFOLDER", AppDomain.CurrentDomain.BaseDirectory);
+        using var qsiusbdKey = TestRegistry.CreateSubKey(@"SOFTWARE\QSIUSBD");
+        qsiusbdKey.SetValue("APPLICATIONFOLDER", AppDomain.CurrentDomain.BaseDirectory);
 #pragma warning disable CS0436 // Type conflicts with imported type
-        usbipdKey.SetValue("Version", GitVersionInformation.MajorMinorPatch);
+        qsiusbdKey.SetValue("Version", GitVersionInformation.MajorMinorPatch);
 #pragma warning restore CS0436 // Type conflicts with imported type
-        using var devicesKey = usbipdKey.CreateSubKey("Devices");
-        using var policyKey = usbipdKey.CreateSubKey("Policy");
+        using var devicesKey = qsiusbdKey.CreateSubKey("Devices");
         UsbipdRegistry.TestInstance?.Dispose();
         UsbipdRegistry.TestInstance = new(TestRegistry);
     }
@@ -62,6 +62,22 @@ sealed class CommandHandlersCli_Tests
 
     public TestContext TestContext { get; set; }
 
+    /// <summary>
+    /// Binds and policy rules are in SQL Server; these tests need the database of appsettings.json
+    /// (or the environment variable ConnectionStrings__Usbipd).
+    /// </summary>
+    static void RequireDatabase()
+    {
+        try
+        {
+            _ = Usbipd.Data.BindStore.GetBindInfos();
+        }
+        catch (Exception ex) when (Usbipd.Data.UserStore.IsDatabaseError(ex))
+        {
+            Assert.Inconclusive($"No usbipd database: {ex.Message}");
+        }
+    }
+
     [TestMethod]
     public async Task License()
     {
@@ -74,6 +90,7 @@ sealed class CommandHandlersCli_Tests
     [TestMethod]
     public async Task List()
     {
+        RequireDatabase();
         var cli = (ICommandHandlers)new CommandHandlers();
         var console = new TestConsole();
 
@@ -83,6 +100,7 @@ sealed class CommandHandlersCli_Tests
     [TestMethod]
     public async Task List_UsbIds()
     {
+        RequireDatabase();
         var cli = (ICommandHandlers)new CommandHandlers();
         var console = new TestConsole();
 
@@ -92,6 +110,7 @@ sealed class CommandHandlersCli_Tests
     [TestMethod]
     public async Task List_Connected()
     {
+        RequireDatabase();
         var cli = (ICommandHandlers)new CommandHandlers();
         var console = new TestConsole();
 
@@ -103,18 +122,10 @@ sealed class CommandHandlersCli_Tests
     [TestMethod]
     public async Task State()
     {
+        RequireDatabase();
         var cli = (ICommandHandlers)new CommandHandlers();
         var console = new TestConsole();
 
         await cli.State(console, TestContext.CancellationToken);
-    }
-
-    [TestMethod]
-    public async Task PolicyList()
-    {
-        var cli = (ICommandHandlers)new CommandHandlers();
-        var console = new TestConsole();
-
-        await cli.PolicyList(console, TestContext.CancellationToken);
     }
 }

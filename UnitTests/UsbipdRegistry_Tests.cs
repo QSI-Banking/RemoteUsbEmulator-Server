@@ -1,4 +1,5 @@
 ﻿// SPDX-FileCopyrightText: 2025 Frans van Dorsselaer
+// SPDX-FileCopyrightText: 2026 QSI Banking
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
@@ -12,7 +13,7 @@ sealed class UsbipdRegistry_Tests
 {
     static RegistryKey TestBaseKey = null!;
 
-    const string TestBaseKeyName = @"usbipd-win-tests-can-be-removed";
+    const string TestBaseKeyName = @"QSIUSBD-tests-can-be-removed";
 
     [ClassInitialize]
     public static void ClassInitialize(TestContext testContext)
@@ -38,20 +39,19 @@ sealed class UsbipdRegistry_Tests
 
         TestRegistryName = Guid.NewGuid().ToString("B");
         TestRegistry = TestBaseKey.CreateSubKey(TestRegistryName);
-        using var usbipdKey = TestRegistry.CreateSubKey(@"SOFTWARE\usbipd-win");
-        usbipdKey.SetValue("APPLICATIONFOLDER", AppDomain.CurrentDomain.BaseDirectory);
+        using var qsiusbdKey = TestRegistry.CreateSubKey(@"SOFTWARE\QSIUSBD");
+        qsiusbdKey.SetValue("APPLICATIONFOLDER", AppDomain.CurrentDomain.BaseDirectory);
 #pragma warning disable CS0436 // Type conflicts with imported type
-        usbipdKey.SetValue("Version", GitVersionInformation.MajorMinorPatch);
+        qsiusbdKey.SetValue("Version", GitVersionInformation.MajorMinorPatch);
 #pragma warning restore CS0436 // Type conflicts with imported type
-        using var devicesKey = usbipdKey.CreateSubKey("Devices");
-        using var policyKey = usbipdKey.CreateSubKey("Policy");
+        using var devicesKey = qsiusbdKey.CreateSubKey("Devices");
         UsbipdRegistry.TestInstance?.Dispose();
         UsbipdRegistry.TestInstance = new(TestRegistry);
     }
 
     void SetUninstalled()
     {
-        TestRegistry.DeleteSubKeyTree(@"SOFTWARE\usbipd-win", false);
+        TestRegistry.DeleteSubKeyTree(@"SOFTWARE\QSIUSBD", false);
         UsbipdRegistry.TestInstance?.Dispose();
         UsbipdRegistry.TestInstance = new(TestRegistry);
     }
@@ -103,7 +103,7 @@ sealed class UsbipdRegistry_Tests
         var bound = UsbipdRegistry.Instance.GetBoundDevices();
 
         // Manually remove the InstanceId value from one of the devices.
-        TestRegistry.OpenSubKey($@"SOFTWARE\usbipd-win\Devices\{bound.First().PersistedGuid:B}", true)!.DeleteValue("InstanceId");
+        TestRegistry.OpenSubKey($@"SOFTWARE\QSIUSBD\Devices\{bound.First().PersistedGuid:B}", true)!.DeleteValue("InstanceId");
 
         Assert.HasCount(1, UsbipdRegistry.Instance.GetBoundDevices());
         Assert.DoesNotContain(d => d.PersistedGuid == bound.First().PersistedGuid, UsbipdRegistry.Instance.GetBoundDevices());
@@ -132,7 +132,7 @@ sealed class UsbipdRegistry_Tests
         var bound = UsbipdRegistry.Instance.GetBoundDevices();
 
         // Manually remove the InstanceId value from one of the devices.
-        TestRegistry.OpenSubKey($@"SOFTWARE\usbipd-win\Devices\{bound.First().PersistedGuid:B}", true)!.DeleteValue("Description");
+        TestRegistry.OpenSubKey($@"SOFTWARE\QSIUSBD\Devices\{bound.First().PersistedGuid:B}", true)!.DeleteValue("Description");
 
         Assert.HasCount(1, UsbipdRegistry.Instance.GetBoundDevices());
         Assert.DoesNotContain(d => d.PersistedGuid == bound.First().PersistedGuid, UsbipdRegistry.Instance.GetBoundDevices());
@@ -173,98 +173,89 @@ sealed class UsbipdRegistry_Tests
     }
 
     [TestMethod]
-    public void AddPolicyRule()
+    public void CountPolicyRules()
     {
-        var testRule = new PolicyRuleAutoBind(PolicyRuleEffect.Allow, new(1, 2), new(0x1111, 0x2222));
+        // Policy rules are no longer supported; earlier versions' rules are only counted for 'qsiusbd db import-registry'.
+        Assert.AreEqual(0, UsbipdRegistry.Instance.CountPolicyRules());
+        using (var qsiusbdKey = TestRegistry.OpenSubKey(@"SOFTWARE\QSIUSBD", true)!)
+        using (var policyKey = qsiusbdKey.CreateSubKey("Policy"))
+        {
+            policyKey.CreateSubKey(Guid.NewGuid().ToString("B")).Dispose();
+            policyKey.CreateSubKey(Guid.NewGuid().ToString("B")).Dispose();
+        }
+        UsbipdRegistry.TestInstance?.Dispose();
+        UsbipdRegistry.TestInstance = new(TestRegistry);
+        Assert.AreEqual(2, UsbipdRegistry.Instance.CountPolicyRules());
+    }
 
-        UsbipdRegistry.Instance.AddPolicyRule(testRule);
+    static readonly Guid TestDeviceGuid = Guid.Parse("{B60EDA76-B612-4337-8270-FB97E53F8376}");
+    static readonly Guid OtherDeviceGuid = Guid.Parse("{E863A2AF-AE47-440B-A32B-FAB1C03017AB}");
 
-        Assert.HasCount(1, UsbipdRegistry.Instance.GetPolicyRules());
+    [TestMethod]
+    public void UserDevice_NoUsersKey()
+    {
+        Assert.IsNull(UsbipdRegistry.Instance.GetUserDevice("qsi-test"));
+        Assert.IsEmpty(UsbipdRegistry.Instance.GetUserDevices());
+        Assert.IsFalse(UsbipdRegistry.Instance.RemoveUser("qsi-test"));
+        UsbipdRegistry.Instance.RemoveAllUsers();
     }
 
     [TestMethod]
-    public void AddPolicyRule_Invalid()
+    public void UserDevice_SetGetCaseInsensitive()
     {
-        var invalidRule = new PolicyRuleAutoBind(PolicyRuleEffect.Allow, null, null);
+        UsbipdRegistry.Instance.SetUserDevice("qsi-test", TestDeviceGuid);
+        Assert.AreEqual(TestDeviceGuid, UsbipdRegistry.Instance.GetUserDevice("qsi-test"));
+        Assert.AreEqual(TestDeviceGuid, UsbipdRegistry.Instance.GetUserDevice("QSI-Test"));
+    }
 
+    [TestMethod]
+    public void UserDevice_Replace()
+    {
+        UsbipdRegistry.Instance.SetUserDevice("qsi-test", TestDeviceGuid);
+        UsbipdRegistry.Instance.SetUserDevice("qsi-test", OtherDeviceGuid);
+        Assert.AreEqual(OtherDeviceGuid, UsbipdRegistry.Instance.GetUserDevice("qsi-test"));
+        Assert.HasCount(1, UsbipdRegistry.Instance.GetUserDevices());
+    }
+
+    [TestMethod]
+    public void UserDevice_Remove()
+    {
+        UsbipdRegistry.Instance.SetUserDevice("alice", TestDeviceGuid);
+        UsbipdRegistry.Instance.SetUserDevice("bob", TestDeviceGuid);
+        Assert.IsTrue(UsbipdRegistry.Instance.RemoveUser("alice"));
+        Assert.IsFalse(UsbipdRegistry.Instance.RemoveUser("alice"));
+        Assert.IsNull(UsbipdRegistry.Instance.GetUserDevice("alice"));
+        Assert.AreEqual(TestDeviceGuid, UsbipdRegistry.Instance.GetUserDevice("bob"));
+    }
+
+    [TestMethod]
+    public void UserDevice_RemoveAll()
+    {
+        UsbipdRegistry.Instance.SetUserDevice("alice", TestDeviceGuid);
+        UsbipdRegistry.Instance.SetUserDevice("bob", OtherDeviceGuid);
+        Assert.HasCount(2, UsbipdRegistry.Instance.GetUserDevices());
+        UsbipdRegistry.Instance.RemoveAllUsers();
+        Assert.IsEmpty(UsbipdRegistry.Instance.GetUserDevices());
+    }
+
+    [TestMethod]
+    public void UserDevice_InvalidName()
+    {
         Assert.ThrowsExactly<ArgumentException>(() =>
         {
-            UsbipdRegistry.Instance.AddPolicyRule(invalidRule);
+            UsbipdRegistry.Instance.SetUserDevice("bad name", TestDeviceGuid);
         });
-        Assert.HasCount(0, UsbipdRegistry.Instance.GetPolicyRules());
+        Assert.IsNull(UsbipdRegistry.Instance.GetUserDevice("bad name"));
     }
 
     [TestMethod]
-    public void AddPolicyRule_Duplicate()
+    public void UserDevice_InvalidGuidIgnored()
     {
-        var testRule = new PolicyRuleAutoBind(PolicyRuleEffect.Allow, new(1, 2), new(0x1111, 0x2222));
-
-        UsbipdRegistry.Instance.AddPolicyRule(testRule);
-
-        Assert.ThrowsExactly<ArgumentException>(() =>
+        using (var userKey = TestRegistry.CreateSubKey(@"SOFTWARE\QSIUSBD\Users\broken"))
         {
-            UsbipdRegistry.Instance.AddPolicyRule(testRule);
-        });
-        Assert.HasCount(1, UsbipdRegistry.Instance.GetPolicyRules());
-    }
-
-    [TestMethod]
-    public void RemovePolicyRule()
-    {
-        var testRule1 = new PolicyRuleAutoBind(PolicyRuleEffect.Allow, new(1, 1), new(0x1111, 0x1111));
-        var testRule2 = new PolicyRuleAutoBind(PolicyRuleEffect.Allow, new(2, 2), new(0x2222, 0x2222));
-
-        UsbipdRegistry.Instance.AddPolicyRule(testRule1);
-        UsbipdRegistry.Instance.AddPolicyRule(testRule2);
-        Assert.HasCount(2, UsbipdRegistry.Instance.GetPolicyRules());
-
-        var rules = UsbipdRegistry.Instance.GetPolicyRules();
-
-        UsbipdRegistry.Instance.RemovePolicyRule(rules.First().Key);
-
-        Assert.HasCount(1, UsbipdRegistry.Instance.GetPolicyRules());
-        Assert.DoesNotContain(d => d.Key == rules.First().Key, UsbipdRegistry.Instance.GetPolicyRules());
-    }
-
-    [TestMethod]
-    public void RemovePolicyRule_NonExistent()
-    {
-        var testRule1 = new PolicyRuleAutoBind(PolicyRuleEffect.Allow, new(1, 1), new(0x1111, 0x1111));
-        var testRule2 = new PolicyRuleAutoBind(PolicyRuleEffect.Allow, new(2, 2), new(0x2222, 0x2222));
-
-        UsbipdRegistry.Instance.AddPolicyRule(testRule1);
-        UsbipdRegistry.Instance.AddPolicyRule(testRule2);
-        Assert.HasCount(2, UsbipdRegistry.Instance.GetPolicyRules());
-
-        var bogusGuid = Guid.Parse("12345678-0000-4000-0000-000000000000");
-        UsbipdRegistry.Instance.RemovePolicyRule(bogusGuid);
-
-        Assert.HasCount(2, UsbipdRegistry.Instance.GetPolicyRules());
-    }
-
-    [TestMethod]
-    public void RemovePolicyRule_All()
-    {
-        var testRule1 = new PolicyRuleAutoBind(PolicyRuleEffect.Allow, new(1, 1), new(0x1111, 0x1111));
-        var testRule2 = new PolicyRuleAutoBind(PolicyRuleEffect.Allow, new(2, 2), new(0x2222, 0x2222));
-
-        UsbipdRegistry.Instance.AddPolicyRule(testRule1);
-        UsbipdRegistry.Instance.AddPolicyRule(testRule2);
-        Assert.HasCount(2, UsbipdRegistry.Instance.GetPolicyRules());
-
-        UsbipdRegistry.Instance.RemovePolicyRuleAll();
-
-        Assert.HasCount(0, UsbipdRegistry.Instance.GetPolicyRules());
-    }
-
-    [TestMethod]
-    public void GetPolicyRules_NotInstalled()
-    {
-        SetUninstalled();
-
-        Assert.ThrowsExactly<UnexpectedResultException>(() =>
-        {
-            _ = UsbipdRegistry.Instance.GetPolicyRules();
-        });
+            userKey.SetValue("DeviceGuid", "not-a-guid");
+        }
+        Assert.IsNull(UsbipdRegistry.Instance.GetUserDevice("broken"));
+        Assert.IsEmpty(UsbipdRegistry.Instance.GetUserDevices());
     }
 }

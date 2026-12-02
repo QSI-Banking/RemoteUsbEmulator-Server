@@ -1,4 +1,5 @@
 ﻿// SPDX-FileCopyrightText: 2025 Frans van Dorsselaer
+// SPDX-FileCopyrightText: 2026 QSI Banking
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
@@ -114,11 +115,38 @@ sealed partial class WindowsDevice : IEquatable<WindowsDevice>
 
     public const string UnknownDescription = "Unknown device";
 
-    /// <returns>An amalgamated "best" description of the device.</returns>
+    /// <summary>
+    /// Appended to the name Device Manager shows for a device on the VBoxUSB driver; never part of <see cref="Description"/>.
+    /// </summary>
+    public const string SharedNameNote = " (shared by qsiusbd)";
+
+
+    /// <summary>
+    /// The product name the device reports itself (its USB product string), whatever driver it has; <see langword="null"/> if it has none.
+    /// </summary>
+    public string? ProductName => TryGetProperty(Node, PInvoke.DEVPKEY_Device_BusReportedDeviceDesc, out string name)
+        && !string.IsNullOrWhiteSpace(name) ? name.Trim() : null;
+
+    /// <returns>An amalgamated "best" description of the device: always the real product, also while it is shared.</returns>
     public string Description
     {
         get
         {
+            if (HasVBoxDriver)
+            {
+                // The VBoxUSB driver has no names of its own and the device has no child devices then;
+                // the product string is what the device is.
+                if (ProductName is { } productName)
+                {
+                    return productName;
+                }
+                if (TryGetProperty(Node, PInvoke.DEVPKEY_NAME, out string sharedName))
+                {
+                    sharedName = StripSharedNameNote(sharedName.Trim());
+                    return string.IsNullOrEmpty(sharedName) ? UnknownDescription : sharedName;
+                }
+                return UnknownDescription;
+            }
             var isCompositeDevice = TryGetProperty(Node, PInvoke.DEVPKEY_Device_CompatibleIds, out string[] compatibleIds)
                 && compatibleIds.Contains(@"USB\COMPOSITE");
             if (!isCompositeDevice)
@@ -183,12 +211,21 @@ sealed partial class WindowsDevice : IEquatable<WindowsDevice>
         }
     }
 
+    static string StripSharedNameNote(string name)
+    {
+        return name.EndsWith(SharedNameNote, StringComparison.Ordinal) ? name[..^SharedNameNote.Length].TrimEnd() : name;
+    }
+
+    /// <summary>
+    /// The name Device Manager shows for a shared device: the real product, with a note that qsiusbd shares it.
+    /// </summary>
     /// <returns>true on success.</returns>
     public bool SetFriendlyName()
     {
+        var name = (ProductName ?? UnknownDescription) + SharedNameNote;
         // NOTE: Must include terminating NUL character.
         return PInvoke.CM_Set_DevNode_Property(Node, PInvoke.DEVPKEY_Device_FriendlyName, DEVPROPTYPE.DEVPROP_TYPE_STRING,
-            Encoding.Unicode.GetBytes("USBIP Shared Device\0"), 0) == CONFIGRET.CR_SUCCESS;
+            Encoding.Unicode.GetBytes(name + "\0"), 0) == CONFIGRET.CR_SUCCESS;
     }
 
     [GeneratedRegex(@"^Port_#([0-9]{4}).Hub_#([0-9]{4})$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -218,6 +255,39 @@ sealed partial class WindowsDevice : IEquatable<WindowsDevice>
             var bus = ushort.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture);
             var port = ushort.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
             return bus == 0 || port == 0 ? BusId.IncompatibleHub : new(bus, port);
+        }
+    }
+
+    /// <summary>
+    /// CM_DEVCAP_UNIQUEID: the last part of the instance ID is the USB serial number of the device.
+    /// Without it, that part is made up from the hub port, so the instance ID names the port and not the device.
+    /// </summary>
+    public bool HasUniqueId => TryGetProperty(Node, PInvoke.DEVPKEY_Device_Capabilities, out uint capabilities) && (capabilities & 0x10) != 0;
+
+    /// <summary>
+    /// The USB serial number, or <see langword="null"/> if the device does not report a unique one.
+    /// </summary>
+    public string? SerialNumber => HasUniqueId ? InstanceId[(InstanceId.LastIndexOf('\\') + 1)..] : null;
+
+    /// <summary>
+    /// Where the device is plugged in, as a path of controller and hub ports (for example PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(2));
+    /// <see langword="null"/> if Windows does not know.
+    /// </summary>
+    public string? LocationPath => TryGetProperty(Node, PInvoke.DEVPKEY_Device_LocationPaths, out string[] paths) && paths.Length > 0
+        ? paths[0] : null;
+
+    /// <summary>
+    /// When Windows last saw the device arrive (plugged in, or started again by a driver install); <see langword="null"/>
+    /// if Windows does not report it. It does not change on attach or detach.
+    /// </summary>
+    public DateTime? LastArrivalUtc
+    {
+        get
+        {
+            const int FileTimeLength = 8;
+            return TryGetProperty(Node, PInvoke.DEVPKEY_Device_LastArrivalDate, out byte[] buffer, out var propertyType)
+                && propertyType == DEVPROPTYPE.DEVPROP_TYPE_FILETIME && buffer.Length == FileTimeLength
+                ? DateTime.FromFileTimeUtc(MemoryMarshal.Read<long>(buffer)) : null;
         }
     }
 

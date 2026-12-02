@@ -1,4 +1,5 @@
 ﻿// SPDX-FileCopyrightText: 2025 Frans van Dorsselaer
+// SPDX-FileCopyrightText: 2026 QSI Banking
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
@@ -11,7 +12,7 @@ sealed class TestConsole : IConsole
 
     public TextWriter Error { get; private set; } = new StringWriter();
 
-    public bool IsOutputRedirected => true;
+    public bool IsOutputRedirected { get; init; } = true;
 
     public bool IsErrorRedirected => true;
 

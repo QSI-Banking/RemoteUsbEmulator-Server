@@ -1,4 +1,5 @@
 ﻿// SPDX-FileCopyrightText: 2022 Frans van Dorsselaer
+// SPDX-FileCopyrightText: 2026 QSI Banking
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
@@ -16,7 +17,7 @@ sealed partial class CommandHandlers : ICommandHandlers
         {
             return ExitCode.Failure;
         }
-        if (!CheckWriteAccess(console))
+        if (!CheckElevated(console))
         {
             return ExitCode.AccessDenied;
         }
@@ -41,6 +42,8 @@ sealed partial class CommandHandlers : ICommandHandlers
                         // It is smart enough to only log events when a listener is attached.
                         { $"Logging:Etw:LogLevel:{nameof(Usbipd)}", "Trace" }
                     })
+                // TLS and other settings, next to qsiusbd.exe (also when running from a console in another directory)
+                .AddJsonFile(Path.Combine(AppContext.BaseDirectory, "appsettings.json"), optional: true, reloadOnChange: false)
                 // allow overrides from the environment
                 .AddEnvironmentVariables()
                 // allow overrides from the command line
@@ -56,6 +59,16 @@ sealed partial class CommandHandlers : ICommandHandlers
             .ConfigureServices((hostContext, services) => _ = services
                 .AddHostedService<Server>()
                 .AddSingleton<PcapNg>()
+                .AddSingleton(TimeProvider.System)
+                .AddSingleton<IUserAuthenticator, SqlUserAuthenticator>()
+                .AddSingleton<IUserDeviceMap, SqlUserDeviceMap>()
+                .AddSingleton<IClientAllowList, SqlClientAllowList>()
+                .AddSingleton<SessionRegistry>()
+                .AddSingleton<WrongCodeLimiter>()
+                .AddHostedService<SessionMonitor>()
+                .AddHostedService<OtpSecretRotation>()
+                .AddSingleton<BindWatcher>()
+                .AddHostedService(provider => provider.GetRequiredService<BindWatcher>())
                 .AddScoped<ClientContext>()
                 .AddScoped<ConnectedClient>()
                 .AddScoped<AttachedClient>()

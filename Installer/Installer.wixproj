@@ -1,6 +1,7 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <!--
 SPDX-FileCopyrightText: 2020 Frans van Dorsselaer
+SPDX-FileCopyrightText: 2026 QSI Banking
 
 SPDX-License-Identifier: GPL-3.0-only
 -->
@@ -9,14 +10,18 @@ SPDX-License-Identifier: GPL-3.0-only
     <AcceptEula>wix7</AcceptEula>
     <Platforms>x64;ARM64</Platforms>
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
-    <OutputName>usbipd-win</OutputName>
+    <OutputName>QSIUSBD</OutputName>
     <DefineConstants>Copyright=$(Copyright)</DefineConstants>
     <Pedantic>true</Pedantic>
     <BuildProjectReferences>false</BuildProjectReferences>
+    <!-- ICE17: the certificate drop-downs of the TLS dialog are filled at run time (ListCertificates custom action) -->
+    <SuppressIces>ICE17</SuppressIces>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Usbipd\Usbipd.csproj" Publish="true" />
     <ProjectReference Include="..\Usbipd.PowerShell\Usbipd.PowerShell.csproj" Publish="true" />
+    <!-- DTF custom actions for the TLS dialog (certificate lists); built by the solution build -->
+    <ProjectReference Include="..\Usbipd.InstallerActions\Usbipd.InstallerActions.csproj" />
   </ItemGroup>
   <ItemGroup>
     <BindPath Include="..\Usbipd\bin\publish\$(Platform)" />
@@ -47,7 +52,7 @@ SPDX-License-Identifier: GPL-3.0-only
     It also ensures that 2 builds of the same x.y.z version will never be installed simultaneously.
     The alternative (WiX AllowSameVersionUpgrades) causes ICE61.
     -->
-    <CreateProperty Value="$(DefineConstants);ProductCode=EA1D5623-E6A7-4E4A-9259-E39722$([System.Byte]::Parse($(GitVersion_Major)).ToString(X2))$([System.Byte]::Parse($(GitVersion_Minor)).ToString(X2))$([System.Byte]::Parse($(GitVersion_Patch)).ToString(X2))">
+    <CreateProperty Value="$(DefineConstants);ProductCode=6FA80114-D3EF-4110-B83D-B4A9B0$([System.Byte]::Parse($(GitVersion_Major)).ToString(X2))$([System.Byte]::Parse($(GitVersion_Minor)).ToString(X2))$([System.Byte]::Parse($(GitVersion_Patch)).ToString(X2))">
       <Output TaskParameter="Value" PropertyName="DefineConstants" />
     </CreateProperty>
   </Target>

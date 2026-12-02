@@ -1,4 +1,5 @@
 ﻿// SPDX-FileCopyrightText: 2022 Frans van Dorsselaer
+// SPDX-FileCopyrightText: 2026 QSI Banking
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
@@ -139,5 +140,29 @@ sealed class Parse_bind_Tests
     public void StrayArgument()
     {
         Test(ExitCode.ParseError, "bind", "--busid", TestBusId.ToString(), "stray-argument");
+    }
+
+    [TestMethod]
+    public void ReviewSuccess()
+    {
+        var mock = CreateMock();
+        mock.Setup(m => m.BindReview(false, It.IsNotNull<IConsole>(), It.IsAny<CancellationToken>())).Returns(Task.FromResult(ExitCode.Success));
+
+        Test(ExitCode.Success, mock, "bind", "--review");
+    }
+
+    [TestMethod]
+    public void ReviewYesSuccess()
+    {
+        var mock = CreateMock();
+        mock.Setup(m => m.BindReview(true, It.IsNotNull<IConsole>(), It.IsAny<CancellationToken>())).Returns(Task.FromResult(ExitCode.Success));
+
+        Test(ExitCode.Success, mock, "bind", "--review", "--yes");
+    }
+
+    [TestMethod]
+    public void ReviewWithBusIdFails()
+    {
+        Test(ExitCode.ParseError, "bind", "--review", "--busid", TestBusId.ToString());
     }
 }

@@ -1,5 +1,6 @@
 ﻿// SPDX-FileCopyrightText: 2020 Frans van Dorsselaer
 // SPDX-FileCopyrightText: Microsoft Corporation
+// SPDX-FileCopyrightText: 2026 QSI Banking
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
@@ -9,9 +10,6 @@ using System.CommandLine.Help;
 using System.CommandLine.Invocation;
 using System.CommandLine.Parsing;
 using System.Diagnostics;
-using System.Net;
-using System.Net.NetworkInformation;
-using System.Net.Sockets;
 using System.Reflection;
 using Usbipd.Automation;
 
@@ -48,6 +46,16 @@ static class Program
         return guid;
     }
 
+    static string ParseUserName(ArgumentResult argumentResult)
+    {
+        var value = argumentResult.Tokens[0].Value;
+        if (!UserNames.IsValid(value))
+        {
+            argumentResult.AddError($"Invalid user name '{value}'; use {UserNames.RulesText}.");
+        }
+        return value;
+    }
+
     static VidPid ParseVidPid(ArgumentResult argumentResult)
     {
         if (!VidPid.TryParse(argumentResult.Tokens[0].Value, out var vidPid))
@@ -55,15 +63,6 @@ static class Program
             AddParseError<VidPid>(argumentResult);
         }
         return vidPid;
-    }
-
-    static IPAddress ParseIPAddress(ArgumentResult argumentResult)
-    {
-        if (!IPAddress.TryParse(argumentResult.Tokens[0].Value, out var ipAddress))
-        {
-            AddParseError<IPAddress>(argumentResult);
-        }
-        return ipAddress ?? IPAddress.None;
     }
 
     static string OneOfRequiredText(params Option[] options)
@@ -135,7 +134,7 @@ static class Program
     {
         try
         {
-            return complete()?.Where(s => s.Label.StartsWith(completionContext.WordToComplete)) ?? [];
+            return complete()?.Where(s => s.Label.StartsWith(completionContext.WordToComplete, StringComparison.Ordinal)) ?? [];
         }
 #pragma warning disable CA1031 // Do not catch general exception types (justification: completions are supposed to help, not crash)
         catch
@@ -211,124 +210,10 @@ static class Program
 
     internal static async Task<ExitCode> Run(IConsole console, ICommandHandlers commandHandlers, params string[] args)
     {
-        var rootCommand = new RootCommand("Shares locally connected USB devices to other machines, including Hyper-V guests and WSL 2.");
+        var rootCommand = new RootCommand("Shares locally connected USB devices with authenticated client machines over mutual TLS.");
         {
             var helpOption = rootCommand.Options.Single(option => option is HelpOption);
             helpOption.Action = new CustomHelpAction((HelpAction)helpOption.Action!);
-        }
-        {
-            //
-            //  attach [--auto-attach]
-            //
-            var autoAttachOption = new Option<bool>("--auto-attach", "-a")
-            {
-                Description = "Automatically re-attach when the device is detached or unplugged",
-                Arity = ArgumentArity.Zero,
-            };
-            //
-            //  attach --busid <BUSID>
-            //
-            var busIdOption = new Option<BusId>("--busid", "-b")
-            {
-                Description = "Attach device having <BUSID>",
-                // NOTE: By specifying HelpName, the help text will *not* include the completion hints (which could be empty, or a really long list).
-                HelpName = "BUSID",
-                CustomParser = ParseCompatibleBusId,
-            };
-            busIdOption.CompletionSources.Add(CompatibleBusIdCompletions);
-            //
-            //  attach --wsl [<DISTRIBUTION>]
-            //
-            var wslOption = new Option<string>("--wsl", "-w")
-            {
-                Description = "Attach to WSL, optionally specifying the distribution to use",
-                // NOTE: By specifying HelpName, the help text will *not* include the completion hints (which could be empty, or a really long list).
-                HelpName = "[DISTRIBUTION]",
-                Required = true,
-                Arity = ArgumentArity.ZeroOrOne,
-            };
-            wslOption.CompletionSources.Add(completionContext => CompletionGuard(completionContext, () =>
-                Wsl.CreateAsync(CancellationToken.None).Result?.Select(d => new CompletionItem(d.Name))));
-            //
-            //  attach [--hardware-id <VID>:<PID>]
-            //
-            // NOTE: the alias '-h' is already for '--help'
-            var hardwareIdOption = new Option<VidPid>("--hardware-id", "-i")
-            {
-                Description = "Attach device having <VID>:<PID>",
-                // NOTE: By specifying HelpName, the help text will *not* include the completion hints (which could be empty, or a really long list).
-                HelpName = "VID:PID",
-                CustomParser = ParseVidPid,
-            };
-            hardwareIdOption.CompletionSources.Add(completionContext => CompletionGuard(completionContext, () =>
-                DeviceExtensions.GetAll().Where(d => d.BusId.HasValue).GroupBy(d => d.HardwareId).Select(g => new CompletionItem(g.Key.ToString()))));
-            //
-            //  attach [--host-ip <IPADDRESS>]
-            //
-            // NOTE: the alias '-h' is already for '--help' and '-i' is already for '--hardware-id'.
-            var hostIpOption = new Option<IPAddress>("--host-ip", "-o")
-            {
-                Description = "Use <IPADDRESS> for WSL to connect back to the host",
-                // NOTE: By specifying HelpName, the help text will *not* include the completion hints (which could be empty, or a really long list).
-                HelpName = "IPADDRESS",
-                CustomParser = ParseIPAddress,
-            };
-            hostIpOption.CompletionSources.Add(completionContext => CompletionGuard(completionContext, () =>
-                // Get all non-loopback unicast IPv4 addresses.
-                NetworkInterface.GetAllNetworkInterfaces()
-                    .Where(ni => ni.OperationalStatus == OperationalStatus.Up)
-                    .Select(ni => ni.GetIPProperties().UnicastAddresses)
-                    .SelectMany(uac => uac)
-                    .Where(ua => ua.Address.AddressFamily == AddressFamily.InterNetwork)
-                    .Where(ua => ua.Address.GetAddressBytes()[0] != 127)
-                    .Select(ua => ua.Address.ToString())
-                    .Order()
-                    .Distinct()
-                    .Select(ip => new CompletionItem(ip))));
-            //
-            //  attach [--unplugged]
-            //
-            var unpluggedOption = new Option<bool>("--unplugged", "-u")
-            {
-                Description = "Allows auto-attaching a currently unplugged device",
-                Arity = ArgumentArity.Zero,
-            };
-            //
-            //  attach
-            //
-            var attachCommand = new Command("attach", "Attach a USB device to a client\0" + $"""
-                Attaches a USB device to a client.
-
-                Currently, only WSL is supported. Other clients need to perform an attach using client-side tooling.
-
-                {OneOfRequiredText(busIdOption, hardwareIdOption)}
-                {OptionRequiresText(unpluggedOption, autoAttachOption, busIdOption)}
-                """)
-                {
-                    autoAttachOption,
-                    busIdOption,
-                    hardwareIdOption,
-                    wslOption,
-                    hostIpOption,
-                    unpluggedOption,
-                };
-            attachCommand.Validators.Add(commandResult => ValidateOneOf(commandResult, busIdOption, hardwareIdOption));
-            attachCommand.Validators.Add(commandResult => ValidateOptionRequires(commandResult, unpluggedOption, autoAttachOption, busIdOption));
-            attachCommand.SetAction(async (parseResult, cancellationToken) => (int)(
-                parseResult.GetResult(busIdOption) is not null
-                    ? await commandHandlers.AttachWsl(parseResult.GetRequiredValue(busIdOption),
-                            parseResult.GetValue(autoAttachOption),
-                            parseResult.GetValue(unpluggedOption),
-                            parseResult.GetValue(wslOption),
-                            parseResult.GetValue(hostIpOption),
-                            console, cancellationToken)
-                    : await commandHandlers.AttachWsl(parseResult.GetRequiredValue(hardwareIdOption),
-                            parseResult.GetValue(autoAttachOption),
-                            parseResult.GetValue(wslOption),
-                            parseResult.GetValue(hostIpOption),
-                            console, cancellationToken)
-            ));
-            rootCommand.Subcommands.Add(attachCommand);
         }
         {
             //
@@ -347,7 +232,24 @@ static class Program
             //
             var forceOption = new Option<bool>("--force", "-f")
             {
-                Description = "Force binding; the host cannot use the device",
+                Description = "Accepted for compatibility; every bind is forced",
+                Arity = ArgumentArity.Zero,
+                Hidden = true,
+            };
+            //
+            //  bind [--review]
+            //
+            var reviewOption = new Option<bool>("--review", "-r")
+            {
+                Description = "Review the shared devices after a start of the service",
+                Arity = ArgumentArity.Zero,
+            };
+            //
+            //  bind [--yes]
+            //
+            var yesOption = new Option<bool>("--yes", "-y")
+            {
+                Description = "With '--review': confirm every device that matches, without asking",
                 Arity = ArgumentArity.Zero,
             };
             //
@@ -368,19 +270,27 @@ static class Program
             //
             var bindCommand = new Command("bind", "Bind device\0" + $"""
                 Registers a single USB device for sharing, so it can be attached to other machines. \
-                Unless the '--force' option is used, shared devices remain available to the host \
-                until they are attached to another machine.
+                The device gets the VBoxUSB driver, so this computer can no longer use it, and what the device is \
+                (port, VID:PID, serial number, USB descriptors) is recorded.
 
-                {OneOfRequiredText(busIdOption, hardwareIdOption)}
+                A bind is dropped as soon as the device is unplugged, moved or replaced; bind it again to share it. \
+                After every start of the service (also after a reboot) all shared devices need a review ('--review'): \
+                each device is compared with what was recorded and you confirm it.
+
+                {OneOfRequiredText(busIdOption, hardwareIdOption, reviewOption)}
                 """.Unwrap())
             {
                 busIdOption,
                 forceOption,
                 hardwareIdOption,
+                reviewOption,
+                yesOption,
             };
-            bindCommand.Validators.Add(commandResult => ValidateOneOf(commandResult, busIdOption, hardwareIdOption));
+            bindCommand.Validators.Add(commandResult => ValidateOneOf(commandResult, busIdOption, hardwareIdOption, reviewOption));
             bindCommand.SetAction(async (parseResult, cancellationToken) => (int)(
-                parseResult.GetResult(busIdOption) is not null
+                parseResult.GetValue(reviewOption)
+                    ? await commandHandlers.BindReview(parseResult.GetValue(yesOption), console, cancellationToken)
+                : parseResult.GetResult(busIdOption) is not null
                     ? await commandHandlers.Bind(parseResult.GetRequiredValue(busIdOption),
                             parseResult.GetValue(forceOption),
                             console, cancellationToken)
@@ -488,141 +398,6 @@ static class Program
         }
         {
             //
-            //  policy
-            //
-            var policyCommand = new Command("policy", "Manage policy rules\0" +
-                "Policy rules allow or deny specific operations.");
-            {
-                //
-                //  policy add --effect <EFFECT>
-                //
-                var effectOption = new Option<PolicyRuleEffect>("--effect", "-e")
-                {
-                    Description = "Allow or Deny",
-                    // NOTE: This gets an automatic completion list because of the Enum type.
-                    // HelpName = "EFFECT",
-                    Required = true,
-                };
-                //
-                //  policy add --operation <OPERATION>
-                //
-                var operationOption = new Option<PolicyRuleOperation>("--operation", "-o")
-                {
-                    Description = "Currently only supports 'AutoBind'",
-                    // NOTE: This gets an automatic completion list because of the Enum type.
-                    // HelpName = "OPERATION",
-                    Required = true,
-                };
-                //
-                //  policy add [--busid <BUSID>]
-                //
-                var busIdOption = new Option<BusId>("--busid", "-b")
-                {
-                    Description = "Add a policy for device having <BUSID>",
-                    // NOTE: By specifying HelpName, the help text will *not* include the completion hints (which could be empty, or a really long list).
-                    HelpName = "BUSID",
-                    CustomParser = ParseCompatibleBusId,
-                };
-                busIdOption.CompletionSources.Add(CompatibleBusIdCompletions);
-                //
-                //  policy add [--hardware-id <VID>:<PID>]
-                //
-                // NOTE: the alias '-h' is already for '--help'
-                var hardwareIdOption = new Option<VidPid>("--hardware-id", "-i")
-                {
-                    Description = "Add a policy for device having <VID>:<PID>",
-                    // NOTE: By specifying HelpName, the help text will *not* include the completion hints (which could be empty, or a really long list).
-                    HelpName = "VID:PID",
-                    CustomParser = ParseVidPid,
-                };
-                hardwareIdOption.CompletionSources.Add(completionContext => CompletionGuard(completionContext, () =>
-                    DeviceExtensions.GetAll().GroupBy(d => d.HardwareId).Select(g => new CompletionItem(g.Key.ToString()))));
-                //
-                //  policy add
-                //
-                var addCommand = new Command("add", "Add a policy rule\0" + $"""
-                    Add a new policy rule. The resulting policy will be effective immediately.
-
-                    {AtLeastOneOfRequiredText(busIdOption, hardwareIdOption)}
-                    """)
-                {
-                    effectOption,
-                    operationOption,
-                    busIdOption,
-                    hardwareIdOption,
-                };
-                addCommand.Validators.Add(commandResult => ValidateAtLeastOneOf(commandResult, busIdOption, hardwareIdOption));
-                addCommand.SetAction(async (parseResult, cancellationToken) =>
-                {
-                    var operation = parseResult.GetRequiredValue(operationOption);
-                    return (int)await (operation switch
-                    {
-                        PolicyRuleOperation.AutoBind =>
-                            commandHandlers.PolicyAdd(new PolicyRuleAutoBind(parseResult.GetRequiredValue(effectOption),
-                                    parseResult.GetResult(busIdOption)?.GetRequiredValue(busIdOption),
-                                    parseResult.GetResult(hardwareIdOption)?.GetRequiredValue(hardwareIdOption)),
-                                console, cancellationToken),
-                        _ => throw new UnexpectedResultException($"Unexpected policy rule operation '{operation}'."),
-                    });
-                });
-                policyCommand.Subcommands.Add(addCommand);
-            }
-            {
-                //
-                //  policy list
-                //
-                var listCommand = new Command("list", "List policy rules\0" +
-                    "List all policy rules.");
-                listCommand.SetAction(async (parseResult, cancellationToken) => (int)
-                    await commandHandlers.PolicyList(console, cancellationToken)
-                );
-                policyCommand.Subcommands.Add(listCommand);
-            }
-            {
-                //
-                //  policy remove [--all]
-                //
-                var allOption = new Option<bool>("--all", "-a")
-                {
-                    Description = "Remove all policy rules",
-                    Arity = ArgumentArity.Zero,
-                };
-                //
-                //  policy remove [--guid <GUID>]
-                //
-                var guidOption = new Option<Guid>("--guid", "-g")
-                {
-                    Description = "Remove the policy rule having <GUID>",
-                    // NOTE: By specifying HelpName, the help text will *not* include the completion hints (which could be empty, or a really long list).
-                    HelpName = "GUID",
-                    CustomParser = ParseGuid,
-                };
-                guidOption.CompletionSources.Add(completionContext => CompletionGuard(completionContext, () =>
-                    UsbipdRegistry.Instance.GetPolicyRules().Select(r => new CompletionItem(r.Key.ToString("D")))));
-                //
-                //  policy remove
-                //
-                var removeCommand = new Command("remove", "Remove a policy rule\0" + $"""
-                    Remove existing policy rules. The resulting policy will be effective immediately.
-
-                    {OneOfRequiredText(allOption, guidOption)}
-                    """)
-                {
-                    allOption,
-                    guidOption,
-                };
-                removeCommand.Validators.Add(commandResult => ValidateOneOf(commandResult, allOption, guidOption));
-                removeCommand.SetAction(async (parseResult, cancellationToken) => (int)(
-                    parseResult.GetValue(allOption)
-                        ? await commandHandlers.PolicyRemoveAll(console, cancellationToken)
-                        : await commandHandlers.PolicyRemove(parseResult.GetRequiredValue(guidOption), console, cancellationToken)
-                ));
-                policyCommand.Subcommands.Add(removeCommand);
-            }
-            rootCommand.Subcommands.Add(policyCommand);
-        }
-        {
-            //
             //  server [<KEY=VALUE>...]
             //
             Argument<string[]> keyValueArgument = new("KEY=VALUE")
@@ -689,7 +464,7 @@ static class Program
                 CustomParser = ParseGuid,
             };
             guidOption.CompletionSources.Add(completionContext => CompletionGuard(completionContext, () =>
-                UsbipdRegistry.Instance.GetBoundDevices().Where(d => !d.BusId.HasValue)
+                Data.BindStore.GetBoundDevices().Where(d => !d.BusId.HasValue)
                 .Select(d => new CompletionItem(d.PersistedGuid.GetValueOrDefault().ToString("D")))));
             //
             //  unbind [--hardware-id <VID>:<PID>]
@@ -734,30 +509,327 @@ static class Program
         }
         {
             //
-            //  wsl
+            //  user
             //
-            //  NOTE: This command is obsolete; we just need to inform the user where to find the changes.
+            var userCommand = new Command("user", "Manage users\0" +
+                "Users attach the one device mapped to them by authenticating with a user name and one-time password.");
+            {
+                //
+                //  user add --name <NAME>
+                //
+                var nameOption = new Option<string>("--name", "-n")
+                {
+                    Description = "User name",
+                    HelpName = "NAME",
+                    Required = true,
+                    CustomParser = ParseUserName,
+                };
+                //
+                //  user add [--busid <BUSID>]
+                //
+                var busIdOption = new Option<BusId>("--busid", "-b")
+                {
+                    Description = "Map the user to the shared device having <BUSID>",
+                    // NOTE: By specifying HelpName, the help text will *not* include the completion hints (which could be empty, or a really long list).
+                    HelpName = "BUSID",
+                    CustomParser = ParseCompatibleBusId,
+                };
+                busIdOption.CompletionSources.Add(completionContext => CompletionGuard(completionContext, () =>
+                    Data.BindStore.GetBoundDevices().Where(d => d.BusId.HasValue)
+                    .Select(d => new CompletionItem(d.BusId.GetValueOrDefault().ToString()))));
+                //
+                //  user add [--guid <GUID>]
+                //
+                var guidOption = new Option<Guid>("--guid", "-g")
+                {
+                    Description = "Map the user to the shared device having bind <GUID>",
+                    // NOTE: By specifying HelpName, the help text will *not* include the completion hints (which could be empty, or a really long list).
+                    HelpName = "GUID",
+                    CustomParser = ParseGuid,
+                };
+                guidOption.CompletionSources.Add(completionContext => CompletionGuard(completionContext, () =>
+                    Data.BindStore.GetBoundDevices()
+                    .Select(d => new CompletionItem(d.PersistedGuid.GetValueOrDefault().ToString("D")))));
+                //
+                //  user add [--force]
+                //
+                var forceOption = new Option<bool>("--force", "-f")
+                {
+                    Description = "Replace an existing mapping for the user",
+                    Arity = ArgumentArity.Zero,
+                };
+                //
+                //  user add
+                //
+                var addCommand = new Command("add", "Map a user to a device\0" + $"""
+                    Maps a user to one shared device. The device must already be shared with 'qsiusbd bind'. \
+                    The mapping is persistent and effective immediately.
+
+                    {OneOfRequiredText(busIdOption, guidOption)}
+                    """.Unwrap())
+                {
+                    nameOption,
+                    busIdOption,
+                    guidOption,
+                    forceOption,
+                };
+                addCommand.Validators.Add(commandResult => ValidateOneOf(commandResult, busIdOption, guidOption));
+                addCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                    await commandHandlers.UserAdd(parseResult.GetRequiredValue(nameOption),
+                        parseResult.GetResult(guidOption)?.GetRequiredValue(guidOption),
+                        parseResult.GetResult(busIdOption)?.GetRequiredValue(busIdOption),
+                        parseResult.GetValue(forceOption), console, cancellationToken)
+                );
+                userCommand.Subcommands.Add(addCommand);
+            }
+            {
+                //
+                //  user list
+                //
+                var listCommand = new Command("list", "List users\0" +
+                    "List all users and the device mapped to each.");
+                listCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                    await commandHandlers.UserList(console, cancellationToken)
+                );
+                userCommand.Subcommands.Add(listCommand);
+            }
+            {
+                //
+                //  user remove [--all]
+                //
+                var allOption = new Option<bool>("--all", "-a")
+                {
+                    Description = "Remove all users",
+                    Arity = ArgumentArity.Zero,
+                };
+                //
+                //  user remove [--name <NAME>]
+                //
+                var nameOption = new Option<string>("--name", "-n")
+                {
+                    Description = "Remove the user having <NAME>",
+                    HelpName = "NAME",
+                    CustomParser = ParseUserName,
+                };
+                nameOption.CompletionSources.Add(completionContext => CompletionGuard(completionContext, () =>
+                    Data.UserStore.TryGetUserNames().Select(n => new CompletionItem(n))));
+                //
+                //  user remove
+                //
+                var removeCommand = new Command("remove", "Remove a user\0" + $"""
+                    Removes user mappings. The shared device itself is not affected.
+
+                    {OneOfRequiredText(allOption, nameOption)}
+                    """)
+                {
+                    allOption,
+                    nameOption,
+                };
+                removeCommand.Validators.Add(commandResult => ValidateOneOf(commandResult, allOption, nameOption));
+                removeCommand.SetAction(async (parseResult, cancellationToken) => (int)(
+                    parseResult.GetValue(allOption)
+                        ? await commandHandlers.UserRemoveAll(console, cancellationToken)
+                        : await commandHandlers.UserRemove(parseResult.GetRequiredValue(nameOption), console, cancellationToken)
+                ));
+                userCommand.Subcommands.Add(removeCommand);
+            }
+            {
+                //
+                //  user otp reset --name <NAME>
+                //
+                var nameOption = new Option<string>("--name", "-n")
+                {
+                    Description = "Give the user having <NAME> a new secret",
+                    HelpName = "NAME",
+                    Required = true,
+                    CustomParser = ParseUserName,
+                };
+                nameOption.CompletionSources.Add(completionContext => CompletionGuard(completionContext, () =>
+                    Data.UserStore.TryGetUserNames().Select(n => new CompletionItem(n))));
+                var resetCommand = new Command("reset", "Give a user a new one-time password secret\0" +
+                    "Creates a new secret for the user's authenticator app and shows it once. " +
+                    "Codes from the old secret stop working immediately.")
+                {
+                    nameOption,
+                };
+                resetCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                    await commandHandlers.UserOtpReset(parseResult.GetRequiredValue(nameOption), console, cancellationToken)
+                );
+                //
+                //  user otp status
+                //
+                var statusCommand = new Command("status", "Show the certificates of the secrets\0" +
+                    "Shows which certificates the secrets are encrypted to. After a certificate rotation, the old certificate " +
+                    "can be removed once no secret uses it.");
+                statusCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                    await commandHandlers.UserOtpStatus(console, cancellationToken)
+                );
+                var otpCommand = new Command("otp", "Manage one-time password secrets\0" +
+                    "A user signs in with a code from an authenticator app (TOTP). 'qsiusbd user add' creates the secret of a new user.");
+                otpCommand.Subcommands.Add(resetCommand);
+                otpCommand.Subcommands.Add(statusCommand);
+                userCommand.Subcommands.Add(otpCommand);
+            }
+            rootCommand.Subcommands.Add(userCommand);
+        }
+        {
             //
-            var wslCommand = new Command("wsl")
+            //  client
+            //
+            var clientCommand = new Command("client", "Manage client certificates\0" +
+                "Only listed, enabled client certificates may connect (to all servers). " +
+                "They must also be issued by a CA in qsiusbd:Tls:ClientCaThumbprints.");
+
+            static Option<string> CreateThumbprintOption(string description, bool required)
             {
-                Hidden = true,
-            };
-            wslCommand.Options.Add(new Option<bool>("--help", "-h", "-?")
+                var option = new Option<string>("--thumbprint", "-t")
+                {
+                    Description = description,
+                    HelpName = "THUMBPRINT",
+                    Required = required,
+                    CustomParser = result => TlsSettings.CleanThumbprint(result.Tokens[0].Value),
+                };
+                option.CompletionSources.Add(completionContext => CompletionGuard(completionContext, () =>
+                    CommandHandlers.TryGetClientThumbprints().Select(t => new CompletionItem(t))));
+                return option;
+            }
             {
-                Arity = ArgumentArity.Zero,
-            });
-            wslCommand.Arguments.Add(new Argument<string[]>("ANY")
+                //
+                //  client add [--thumbprint <THUMBPRINT>]
+                //
+                var thumbprintOption = CreateThumbprintOption("Allow the client certificate having SHA-1 <THUMBPRINT>", false);
+                //
+                //  client add [--certificate <FILE>]
+                //
+                var certificateOption = new Option<string>("--certificate", "-c")
+                {
+                    Description = "Allow the client certificate in <FILE> (.cer, DER or PEM, no private key)",
+                    HelpName = "FILE",
+                };
+                //
+                //  client add --name <NAME>
+                //
+                var nameOption = new Option<string>("--name", "-n")
+                {
+                    Description = "Name for administrators, for example the client's computer name",
+                    HelpName = "NAME",
+                    Required = true,
+                };
+                //
+                //  client add
+                //
+                var addCommand = new Command("add", "Allow a client certificate\0" + $"""
+                    Allows a client certificate to connect to all servers. Effective within a few seconds.
+
+                    {OneOfRequiredText(thumbprintOption, certificateOption)}
+                    """.Unwrap())
+                {
+                    thumbprintOption,
+                    certificateOption,
+                    nameOption,
+                };
+                addCommand.Validators.Add(commandResult => ValidateOneOf(commandResult, thumbprintOption, certificateOption));
+                addCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                    await commandHandlers.ClientAdd(parseResult.GetValue(thumbprintOption), parseResult.GetValue(certificateOption),
+                        parseResult.GetRequiredValue(nameOption), console, cancellationToken)
+                );
+                clientCommand.Subcommands.Add(addCommand);
+            }
             {
-                Arity = ArgumentArity.ZeroOrMore,
-            });
-            wslCommand.SetAction(async (parseResult, cancellationToken) =>
+                //
+                //  client list
+                //
+                var listCommand = new Command("list", "List client certificates\0" +
+                    "List all client certificates and whether they may connect.");
+                listCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                    await commandHandlers.ClientList(console, cancellationToken)
+                );
+                clientCommand.Subcommands.Add(listCommand);
+            }
             {
-                // System.CommandLine requires *all* actions to be either asynchronous or synchronous.
-                await Task.CompletedTask;
-                console.ReportError($"The 'wsl' subcommand has been removed. Learn about the new syntax at {Wsl.AttachWslUrl}.");
-                return (int)ExitCode.ParseError;
-            });
-            rootCommand.Subcommands.Add(wslCommand);
+                //
+                //  client enable --thumbprint <THUMBPRINT>
+                //
+                var thumbprintOption = CreateThumbprintOption("Enable the client certificate having <THUMBPRINT>", true);
+                var enableCommand = new Command("enable", "Enable a client certificate\0" +
+                    "Allows a disabled client certificate to connect again.")
+                {
+                    thumbprintOption,
+                };
+                enableCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                    await commandHandlers.ClientEnable(parseResult.GetRequiredValue(thumbprintOption), console, cancellationToken)
+                );
+                clientCommand.Subcommands.Add(enableCommand);
+            }
+            {
+                //
+                //  client disable --thumbprint <THUMBPRINT>
+                //
+                var thumbprintOption = CreateThumbprintOption("Disable the client certificate having <THUMBPRINT>", true);
+                var disableCommand = new Command("disable", "Disable a client certificate\0" +
+                    "Refuses new connections with the certificate, and ends its sessions on all servers within a few seconds.")
+                {
+                    thumbprintOption,
+                };
+                disableCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                    await commandHandlers.ClientDisable(parseResult.GetRequiredValue(thumbprintOption), console, cancellationToken)
+                );
+                clientCommand.Subcommands.Add(disableCommand);
+            }
+            {
+                //
+                //  client remove --thumbprint <THUMBPRINT>
+                //
+                var thumbprintOption = CreateThumbprintOption("Remove the client certificate having <THUMBPRINT>", true);
+                var removeCommand = new Command("remove", "Remove a client certificate\0" +
+                    "Removes the certificate from the list; as disable, but it is no longer listed.")
+                {
+                    thumbprintOption,
+                };
+                removeCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                    await commandHandlers.ClientRemove(parseResult.GetRequiredValue(thumbprintOption), console, cancellationToken)
+                );
+                clientCommand.Subcommands.Add(removeCommand);
+            }
+            rootCommand.Subcommands.Add(clientCommand);
+        }
+        {
+            //
+            //  admin
+            //
+            var adminCommand = new Command("admin", "Run several commands after one sign-in\0" + $"""
+                Every change asks for the credentials of a member of the group set in {AdminAuthorization.GroupKey}. An admin session asks once, \
+                then runs the commands you type until 'exit'. It locks after \
+                {(int)AdminAuthorization.SessionIdleTimeout.TotalMinutes} minutes without a command, \
+                and after {(int)AdminAuthorization.SessionMaxDuration.TotalMinutes} minutes in total.
+                """.Unwrap());
+            adminCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                await commandHandlers.Admin(console, cancellationToken)
+            );
+            rootCommand.Subcommands.Add(adminCommand);
+        }
+        {
+            //
+            //  db migrate
+            //
+            var dbCommand = new Command("db", "Manage the database\0" +
+                "Commands to manage the SQL Server database (ConnectionStrings:Usbipd in appsettings.json).");
+            var migrateCommand = new Command("migrate", "Create or upgrade the database schema\0" +
+                "Applies the pending schema migrations. Run as an account that may change the schema, " +
+                "or let a DBA run Database\\usbipd.sql instead.");
+            migrateCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                await Data.DatabaseCommands.MigrateAsync(console, cancellationToken));
+            dbCommand.Subcommands.Add(migrateCommand);
+            //
+            //  db import-registry
+            //
+            var importCommand = new Command("import-registry", "Move registry settings to the database\0" +
+                "One-time move of the binds and users that earlier versions kept in the registry into the database (policy rules are no longer supported and are skipped). " +
+                "Imported entries are removed from the registry; entries that conflict with the database are kept.");
+            importCommand.SetAction(async (parseResult, cancellationToken) => (int)
+                await commandHandlers.ImportRegistry(console, cancellationToken));
+            dbCommand.Subcommands.Add(importCommand);
+            rootCommand.Subcommands.Add(dbCommand);
         }
         {
             //
@@ -786,6 +858,61 @@ static class Program
             AddInstallerSubcommand("uninstall_stubs", commandHandlers.InstallerUninstallStubs);
             AddInstallerSubcommand("disable_forced", commandHandlers.InstallerDisableForced);
             AddInstallerSubcommand("enable_forced", commandHandlers.InstallerEnableForced);
+            {
+                //
+                //  installer configure [--port <PORT>] [--server-certificate <THUMBPRINT>] [--client-ca <THUMBPRINTS>] [--session-max-minutes <MINUTES>]
+                //                      [--sql-server <SERVER>] [--sql-database <NAME>] [--sql-trust-server-certificate <1|0>]
+                //                      [--admin-group <GROUP>]
+                //
+                var portOption = new Option<string>("--port")
+                {
+                    Description = "TLS port",
+                };
+                var serverCertificateOption = new Option<string>("--server-certificate")
+                {
+                    Description = "Thumbprint of the server certificate in LocalMachine\\My",
+                };
+                var clientCaOption = new Option<string>("--client-ca")
+                {
+                    Description = "Thumbprints of the CAs that issue client certificates",
+                };
+                var sessionMaxMinutesOption = new Option<string>("--session-max-minutes")
+                {
+                    Description = "Minutes after which an attached device is detached",
+                };
+                var sqlServerOption = new Option<string>("--sql-server")
+                {
+                    Description = "SQL Server (instance) name; replaces the connection string",
+                };
+                var sqlDatabaseOption = new Option<string>("--sql-database")
+                {
+                    Description = "Database name (default usbipd)",
+                };
+                var sqlTrustOption = new Option<string>("--sql-trust-server-certificate")
+                {
+                    Description = "1 to trust the SQL Server certificate without validation (development only)",
+                };
+                var adminGroupOption = new Option<string>("--admin-group")
+                {
+                    Description = "Windows group whose members may make changes (local, or DOMAIN\\group)",
+                };
+                var configureCommand = new Command("configure")
+                {
+                    portOption,
+                    serverCertificateOption,
+                    clientCaOption,
+                    sessionMaxMinutesOption,
+                    sqlServerOption,
+                    sqlDatabaseOption,
+                    sqlTrustOption,
+                    adminGroupOption,
+                };
+                configureCommand.SetAction(parseResult => (int)InstallerTlsConfiguration.Configure(console,
+                    parseResult.GetValue(portOption), parseResult.GetValue(serverCertificateOption), parseResult.GetValue(clientCaOption),
+                    parseResult.GetValue(sessionMaxMinutesOption), parseResult.GetValue(sqlServerOption),
+                    parseResult.GetValue(sqlDatabaseOption), parseResult.GetValue(sqlTrustOption), parseResult.GetValue(adminGroupOption)));
+                installCommand.Subcommands.Add(configureCommand);
+            }
 
             rootCommand.Subcommands.Add(installCommand);
         }
@@ -812,6 +939,13 @@ static class Program
                 return ExitCode.Canceled;
             }
             return Enum.IsDefined(exitCode) ? exitCode : throw new UnexpectedResultException($"Unknown exit code {exitCode}");
+        }
+        catch (Exception ex) when (ex is Data.DatabaseConfigurationException or Microsoft.Data.SqlClient.SqlException
+            or Microsoft.EntityFrameworkCore.DbUpdateException)
+        {
+            // Binds, attachments, users and client certificates are in SQL Server.
+            console.ReportError($"Database: {ex.Message}");
+            return ExitCode.Failure;
         }
         catch (AggregateException ex) when (ex.Flatten().InnerExceptions.Any(e => e is OperationCanceledException or TaskCanceledException))
         {

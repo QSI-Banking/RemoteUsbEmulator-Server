@@ -1,10 +1,10 @@
 ﻿// SPDX-FileCopyrightText: 2020 Frans van Dorsselaer
 // SPDX-FileCopyrightText: Microsoft Corporation
+// SPDX-FileCopyrightText: 2026 QSI Banking
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
 using System.Buffers.Binary;
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -20,32 +20,105 @@ using static Usbipd.Interop.UsbIp;
 
 namespace Usbipd;
 
-sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clientContext, IServiceProvider serviceProvider)
+sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clientContext, IServiceProvider serviceProvider,
+    IUserAuthenticator userAuthenticator, IUserDeviceMap userDeviceMap, SessionRegistry sessionRegistry, BindWatcher bindWatcher,
+    WrongCodeLimiter wrongCodeLimiter)
 {
+    readonly WrongCodeLimiter WrongCodeLimiter = wrongCodeLimiter;
+
+    /// <summary>
+    /// How long a refused sign-in takes, at least.
+    /// </summary>
+    static readonly TimeSpan FailedSignInDuration = TimeSpan.FromSeconds(1);
+    readonly BindWatcher BindWatcher = bindWatcher;
     readonly ILogger Logger = logger;
     readonly ClientContext ClientContext = clientContext;
     readonly IServiceProvider ServiceProvider = serviceProvider;
-    readonly NetworkStream Stream = clientContext.TcpClient.GetStream();
+    readonly IUserAuthenticator UserAuthenticator = userAuthenticator;
+    readonly IUserDeviceMap UserDeviceMap = userDeviceMap;
+    readonly SessionRegistry SessionRegistry = sessionRegistry;
+    readonly Stream Stream = clientContext.Stream;
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
         try
         {
-            var opCode = await ReceiveOpCodeAsync(cancellationToken);
+            // The sign-in must be complete within ImportTimeout after the TLS handshake:
+            // a connection with a valid certificate cannot be held open without signing in.
+            using var signInDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            signInDeadline.CancelAfter(SessionRegistry.Settings.ImportTimeout);
+            OpCode opCode;
+            try
+            {
+                opCode = await ReceiveOpCodeAsync(signInDeadline.Token);
+            }
+            catch (OperationCanceledException) when (signInDeadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                Logger.ClientSignInTimeout(ClientContext.ClientAddress, (int)SessionRegistry.Settings.ImportTimeout.TotalSeconds);
+                return;
+            }
             if (Logger.IsEnabled(LogLevel.Debug))
             {
                 Logger.Debug($"Received opcode: {opCode}");
             }
             switch (opCode)
             {
+                case OpCode.OP_REQ_AUTH:
+                    // Authenticate, then exactly one OP_REQ_IMPORT for the user's device.
+                    try
+                    {
+                        if (!await HandleRequestAuthAsync(signInDeadline.Token))
+                        {
+                            return;
+                        }
+                    }
+                    catch (OperationCanceledException) when (signInDeadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                    {
+                        Logger.ClientSignInTimeout(ClientContext.ClientAddress, (int)SessionRegistry.Settings.ImportTimeout.TotalSeconds);
+                        return;
+                    }
+                    // The import must follow within ImportTimeout; an authenticated connection cannot be held open.
+                    byte[] requestedBusId;
+                    using (var importDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                    {
+                        importDeadline.CancelAfter(SessionRegistry.Settings.ImportTimeout);
+                        try
+                        {
+                            opCode = await ReceiveOpCodeAsync(importDeadline.Token);
+                            if (Logger.IsEnabled(LogLevel.Debug))
+                            {
+                                Logger.Debug($"Received opcode: {opCode}");
+                            }
+                            if (opCode != OpCode.OP_REQ_IMPORT)
+                            {
+                                throw new ProtocolViolationException($"unexpected opcode {opCode} after authentication");
+                            }
+                            requestedBusId = new byte[SYSFS_BUS_ID_SIZE];
+                            await Stream.ReadMessageAsync(requestedBusId, importDeadline.Token);
+                        }
+                        catch (OperationCanceledException) when (importDeadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                        {
+                            Logger.ClientImportTimeout(ClientContext.ClientAddress, ClientContext.AuthenticatedUser ?? string.Empty,
+                                (int)SessionRegistry.Settings.ImportTimeout.TotalSeconds);
+                            return;
+                        }
+                    }
+                    await HandleRequestImportAsync(requestedBusId, cancellationToken);
+                    break;
                 case OpCode.OP_REQ_DEVLIST:
-                    await HandleRequestDeviceListAsync(cancellationToken);
+                    // Device enumeration is disabled: clients attach by user name only.
+                    Logger.ClientNotAuthenticated(ClientContext.ClientAddress, opCode.ToString());
+                    await SendOpCodeAsync(OpCode.OP_REP_DEVLIST, Status.ST_NA);
                     break;
                 case OpCode.OP_REQ_IMPORT:
-                    await HandleRequestImportAsync(cancellationToken);
+                    // Import without prior authentication: consume the busid and refuse.
+                    await Stream.ReadMessageAsync(new byte[SYSFS_BUS_ID_SIZE], cancellationToken);
+                    Logger.ClientNotAuthenticated(ClientContext.ClientAddress, opCode.ToString());
+                    await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_NA);
                     break;
                 case OpCode.OP_REP_DEVLIST:
                 case OpCode.OP_REP_IMPORT:
+                case OpCode.OP_REP_AUTH:
                 default:
                     throw new ProtocolViolationException($"unexpected opcode {opCode}");
             }
@@ -62,62 +135,157 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
         }
     }
 
-    static IEnumerable<Device> GetDevicesAvailableForClient(IPAddress ipAddress)
+    /// <summary>
+    /// Reads one length-prefixed (u8) UTF-8 string. The payload is always consumed, so the stream stays in sync.
+    /// </summary>
+    /// <returns><see langword="null"/> if the string is empty, too long, or not valid UTF-8.</returns>
+    async Task<string?> ReceiveLengthPrefixedStringAsync(int maxLength, CancellationToken cancellationToken)
     {
-        return DeviceExtensions.GetAll().Where(device =>
+        var length = new byte[1];
+        await Stream.ReadMessageAsync(length, cancellationToken);
+        var buf = new byte[length[0]];
+        await Stream.ReadMessageAsync(buf, cancellationToken);
+        if (buf.Length == 0 || buf.Length > maxLength)
         {
-            if (!device.BusId.HasValue)
-            {
-                // The device is not currently plugged in.
-                return false;
-            }
-            if (device.BusId.Value.IsIncompatibleHub)
-            {
-                // The hub the device is plugged into is incompatible.
-                return false;
-            }
-            if (device.PersistedGuid.HasValue)
-            {
-                // Device is already bound, so available for attach.
-                return true;
-            }
-            return Policy.IsAutoBindAllowed(device, ipAddress);
-        });
+            return null;
+        }
+        try
+        {
+            return StrictUtf8.GetString(buf);
+        }
+        catch (DecoderFallbackException)
+        {
+            return null;
+        }
     }
 
-    async Task HandleRequestDeviceListAsync(CancellationToken cancellationToken)
+    static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    /// <summary>
+    /// Request: u8 user_len, user, u8 otp_len, otp.
+    /// Reply: OP_REP_AUTH + status; on ST_OK followed by char busid[SYSFS_BUS_ID_SIZE] of the user's device.
+    /// </summary>
+    /// <returns><see langword="true"/> if the client may continue with OP_REQ_IMPORT.</returns>
+    async Task<bool> HandleRequestAuthAsync(CancellationToken cancellationToken)
     {
-        var exportedDevices = new List<ExportedDevice>();
-        foreach (var device in GetDevicesAvailableForClient(ClientContext.ClientAddress))
+        var userName = await ReceiveLengthPrefixedStringAsync(USBIP_MAX_USER, cancellationToken);
+        var otp = await ReceiveLengthPrefixedStringAsync(USBIP_MAX_OTP, cancellationToken);
+        var checkStarted = Stopwatch.GetTimestamp();
+
+        // Never log the one-time password; log the user name only if it is well-formed.
+        var authenticated = false;
+        if (userName is not null && otp is not null && UserNames.IsValid(userName))
         {
             try
             {
-                exportedDevices.Add(await ExportedDevice.GetExportedDevice(device, cancellationToken));
+                authenticated = UserAuthenticator.Authenticate(userName, otp);
             }
-            catch (ConfigurationManagerException) { }
-            catch (Win32Exception) { }
+            catch (Exception ex) when (Data.UserStore.IsDatabaseError(ex))
+            {
+                Logger.UserDatabaseUnavailable(ClientContext.ClientAddress, userName, ex.Message);
+                await SendOpCodeAsync(OpCode.OP_REP_AUTH, Status.ST_SERVER_UNAVAILABLE);
+                return false;
+            }
+        }
+        if (!authenticated || userName is null)
+        {
+            Logger.ClientAuthenticationFailed(ClientContext.ClientAddress, UserNames.IsValid(userName) ? userName : "<invalid>");
+            if (userName is not null && UserNames.IsValid(userName))
+            {
+                DropBindOnTooManyWrongCodes(userName);
+            }
+            // Every refusal takes the same time, whether the user is unknown or the code is wrong,
+            // so the time taken does not tell which user names exist.
+            var remaining = FailedSignInDuration - Stopwatch.GetElapsedTime(checkStarted);
+            if (remaining > TimeSpan.Zero)
+            {
+                await Task.Delay(remaining, cancellationToken);
+            }
+            await SendOpCodeAsync(OpCode.OP_REP_AUTH, Status.ST_AUTH_FAILED);
+            return false;
         }
 
-        await SendOpCodeAsync(OpCode.OP_REP_DEVLIST, Status.ST_OK);
-
-        // reply count
-        var buf = new byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(buf, (uint)exportedDevices.Count);
-        await Stream.WriteAsync(buf, cancellationToken);
-
-        foreach (var exportedDevice in exportedDevices)
+        Guid? guid;
+        Automation.Device? device;
+        bool isMapped;
+        string? invalidReason = null;
+        try
         {
-            exportedDevice.Serialize(Stream, true);
+            guid = UserDeviceMap.GetDeviceGuid(userName);
+            device = guid.HasValue ? Data.BindStore.GetBoundDevices().SingleOrDefault(d => d.PersistedGuid == guid.Value) : null;
+            // Mapped to a device on this server, whether or not that device is shared right now.
+            isMapped = guid.HasValue || Data.UserStore.IsMappedOnThisServer(userName);
+            if (device is not null && device.BusId.HasValue && !device.BusId.Value.IsIncompatibleHub)
+            {
+                invalidReason = await BindWatcher.GetInvalidReasonAsync(guid!.Value, device.InstanceId);
+            }
+        }
+        catch (Exception ex) when (Data.UserStore.IsDatabaseError(ex))
+        {
+            // No attaches while the user database is unreachable.
+            Logger.UserDatabaseUnavailable(ClientContext.ClientAddress, userName, ex.Message);
+            await SendOpCodeAsync(OpCode.OP_REP_AUTH, Status.ST_SERVER_UNAVAILABLE);
+            return false;
+        }
+        if (!isMapped)
+        {
+            Logger.ClientNoDeviceForUser(ClientContext.ClientAddress, userName, guid);
+            await SendOpCodeAsync(OpCode.OP_REP_AUTH, Status.ST_NODEV);
+            return false;
+        }
+        if (device is null || !device.BusId.HasValue || device.BusId.Value.IsIncompatibleHub || invalidReason is not null)
+        {
+            // The user has a device on this server, but only an administrator on the server can make it available again:
+            // the bind was dropped (device removed) or removed, it needs a review after a service start, or the device
+            // is not present or not usable.
+            invalidReason ??= device is null ? "the device is not shared (its bind was dropped or removed)"
+                : !device.BusId.HasValue ? "the device is not present"
+                : "the device is on a hub that is not supported";
+            Logger.ClientBindInvalid(ClientContext.ClientAddress, userName, device?.BusId ?? default, invalidReason);
+            await SendOpCodeAsync(OpCode.OP_REP_AUTH, Status.ST_DEV_NEEDS_ADMIN);
+            return false;
+        }
+
+        ClientContext.AuthenticatedUser = userName;
+        ClientContext.AuthorizedGuid = guid;
+        Logger.ClientAuthenticated(ClientContext.ClientAddress, userName, device.BusId.Value);
+
+        await SendOpCodeAsync(OpCode.OP_REP_AUTH, Status.ST_OK);
+        var buf = new byte[SYSFS_BUS_ID_SIZE];
+        _ = Encoding.UTF8.GetBytes(device.BusId.Value.ToString(), buf);
+        await Stream.WriteAsync(buf, cancellationToken);
+        return true;
+    }
+
+    /// <summary>
+    /// Too many wrong one-time passwords for a user drop the bind of the user's device: no more codes can be tried,
+    /// and an administrator has to bind the device again.
+    /// </summary>
+    void DropBindOnTooManyWrongCodes(string userName)
+    {
+        try
+        {
+            // Only users with a shared device on this server are counted.
+            if (UserDeviceMap.GetDeviceGuid(userName) is not Guid guid
+                || Data.BindStore.GetBindInfos().SingleOrDefault(b => b.Guid == guid) is not { } bind
+                || !WrongCodeLimiter.RecordWrongCode(userName))
+            {
+                return;
+            }
+            Logger.WrongCodeLimitReached(ClientContext.ClientAddress, WrongCodeLimiter.Limit, userName, bind.InstanceId);
+            BindWatcher.DropBind(bind.InstanceId);
+        }
+        catch (Exception ex) when (Data.UserStore.IsDatabaseError(ex))
+        {
+            Logger.UserDatabaseUnavailable(ClientContext.ClientAddress, userName, ex.Message);
         }
     }
 
-    async Task HandleRequestImportAsync(CancellationToken cancellationToken)
+    async Task HandleRequestImportAsync(byte[] requestedBusId, CancellationToken cancellationToken)
     {
         BusId busId;
         {
-            var buf = new byte[SYSFS_BUS_ID_SIZE];
-            await Stream.ReadMessageAsync(buf, cancellationToken);
-            if (!BusId.TryParse(Encoding.UTF8.GetString([.. buf.TakeWhile(b => b != 0)]), out busId))
+            if (!BusId.TryParse(Encoding.UTF8.GetString([.. requestedBusId.TakeWhile(b => b != 0)]), out busId))
             {
                 await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_NODEV);
                 return;
@@ -127,33 +295,57 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
         // whatever happens, try to report "something" to the client
         var status = Status.ST_ERROR;
 
-        VBoxUsbMon? mon = null;
         try
         {
+            // Only the device mapped to the authenticated user may be imported (no policy auto-bind).
+            Automation.Device? device;
+            try
             {
-                // Auto-bind if necessary *and* allowed.
-                var bindDevice = GetDevicesAvailableForClient(ClientContext.ClientAddress).SingleOrDefault(d => d.BusId.HasValue && d.BusId.Value == busId);
-                if (bindDevice is null)
-                {
-                    await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_NODEV);
-                    return;
-                }
-                if (!bindDevice.PersistedGuid.HasValue)
-                {
-                    // The device is not currently bound, but it is allowed by the policy. Auto-bind it now...
-                    Logger.AutoBind(ClientContext.ClientAddress, busId, bindDevice.InstanceId);
-                    UsbipdRegistry.Instance.Persist(bindDevice.InstanceId, bindDevice.Description);
-                }
+                device = Data.BindStore.GetBoundDevices().SingleOrDefault(d => d.BusId.HasValue && d.BusId.Value == busId);
             }
-
-            var device = UsbipdRegistry.Instance.GetBoundDevices().SingleOrDefault(d => d.BusId.HasValue && d.BusId.Value == busId);
-            if (device is null)
+            catch (Exception ex) when (Data.UserStore.IsDatabaseError(ex))
             {
+                Logger.UserDatabaseUnavailable(ClientContext.ClientAddress, ClientContext.AuthenticatedUser ?? string.Empty, ex.Message);
+                await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_SERVER_UNAVAILABLE);
+                return;
+            }
+            if (ClientContext.AuthenticatedUser is null || device is null || device.PersistedGuid != ClientContext.AuthorizedGuid)
+            {
+                Logger.ClientImportRefused(ClientContext.ClientAddress, ClientContext.AuthenticatedUser ?? string.Empty, busId);
                 await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_NODEV);
                 return;
             }
             Debug.Assert(device.BusId.HasValue);
             Debug.Assert(device.PersistedGuid.HasValue);
+
+            // The mapping may have changed since OP_REQ_AUTH.
+            Guid? currentGuid;
+            try
+            {
+                currentGuid = UserDeviceMap.GetDeviceGuid(ClientContext.AuthenticatedUser);
+            }
+            catch (Exception ex) when (Data.UserStore.IsDatabaseError(ex))
+            {
+                Logger.UserDatabaseUnavailable(ClientContext.ClientAddress, ClientContext.AuthenticatedUser, ex.Message);
+                await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_SERVER_UNAVAILABLE);
+                return;
+            }
+            if (currentGuid != device.PersistedGuid)
+            {
+                Logger.ClientImportRefused(ClientContext.ClientAddress, ClientContext.AuthenticatedUser, busId);
+                await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_NODEV);
+                return;
+            }
+
+            // Per-device lock: one import (and attachment) per device, held until the device is detached.
+            using var session = SessionRegistry.TryClaim(device.PersistedGuid.Value, ClientContext.AuthenticatedUser, ClientContext.ClientAddress,
+                ClientContext.ClientCertificateThumbprint ?? string.Empty);
+            if (session is null)
+            {
+                Logger.ClientDeviceBusy(ClientContext.ClientAddress, ClientContext.AuthenticatedUser, busId);
+                await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_DEV_BUSY);
+                return;
+            }
 
             if (device.ClientIPAddress is not null)
             {
@@ -165,32 +357,25 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
 
             status = Status.ST_NA;
 
-            ulong filterId = 0;
+            // The bind must be valid: confirmed by an administrator in this run of the service, the device not removed since,
+            // and the device that is present must be the one that was recorded. Devices are always on the VBoxUSB driver
+            // (forced bind); the driver is never switched for an attach.
+            string? invalidReason;
             try
             {
-                if (!WindowsDevice.TryCreate(device.InstanceId, out var windowsDevice))
-                {
-                    await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_NODEV);
-                    return;
-                }
-                // We use the modern way to restart the device, which works much better than the obsolete VBoxUsbMon port cycling.
-                using var restartingDevice = new RestartingDevice(windowsDevice);
-                if (!windowsDevice.HasVBoxDriver)
-                {
-                    mon = new VBoxUsbMon();
-                    var version = await mon.GetVersion();
-                    if (!VBoxUsbMon.IsVersionSupported(version))
-                    {
-                        throw new NotSupportedException($"VBoxUsbMon version {version.major}.{version.minor} is not supported.");
-                    }
-                    filterId = await mon.AddFilter(exportedDevice);
-                }
+                invalidReason = await BindWatcher.GetInvalidReasonAsync(device.PersistedGuid.Value, device.InstanceId);
             }
-            catch (ConfigurationManagerException ex) when (ex.ConfigRet == CONFIGRET.CR_REMOVE_VETOED)
+            catch (Exception ex) when (Data.UserStore.IsDatabaseError(ex))
             {
-                // The host is actively using the device.
-                status = Status.ST_DEV_BUSY;
-                throw;
+                Logger.UserDatabaseUnavailable(ClientContext.ClientAddress, ClientContext.AuthenticatedUser, ex.Message);
+                await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_SERVER_UNAVAILABLE);
+                return;
+            }
+            if (invalidReason is not null)
+            {
+                Logger.ClientBindInvalid(ClientContext.ClientAddress, ClientContext.AuthenticatedUser, busId, invalidReason);
+                await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_DEV_NEEDS_ADMIN);
+                return;
             }
 
             status = Status.ST_DEV_ERR;
@@ -204,16 +389,36 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
             }
             ClientContext.AttachedBusId = device.BusId;
 
+            // Every session starts with a freshly reset device, whatever state an earlier session left it in.
+            // This is a port reset inside the driver; Windows does not see the device removed.
+            try
+            {
+                _ = await ClientContext.AttachedDevice.IoControlAsync(Interop.VBoxUsb.SUPUSB_IOCTL.USB_RESET, null, null);
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                if (Logger.IsEnabled(LogLevel.Debug))
+                {
+                    Logger.Debug($"Device reset before attach failed: {ex.Message}");
+                }
+            }
+
             CM_Unregister_NotificationSafeHandle? notification = null;
             Logger.ClientAttach(ClientContext.ClientAddress, busId, device.InstanceId);
             try
             {
+                // Recorded for 'qsiusbd list' and 'qsiusbd detach'; no attach without the record.
+                Data.BindStore.SetDeviceAsAttached(device.PersistedGuid.Value, device.BusId.Value, ClientContext.ClientAddress,
+                    vboxDevice.InstanceId, ClientContext.AuthenticatedUser);
+                session.MarkRecorded();
+
                 status = Status.ST_OK;
                 await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_OK);
                 exportedDevice.Serialize(Stream, false);
 
                 // setup token to free device
-                using var attachedClientTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                // Also canceled when the session is revoked (time limit, user removed, mapping changed).
+                using var attachedClientTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session.Token);
                 using var cancelEvent = new AutoResetEvent(false);
                 _ = ThreadPool.RegisterWaitForSingleObject(cancelEvent, (state, timedOut) =>
                 {
@@ -254,38 +459,31 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
                         .ThrowOnError(nameof(PInvoke.CM_Register_Notification));
                 }
 
-                // Detect unbind.
-                using var attachedKey = UsbipdRegistry.Instance.SetDeviceAsAttached(device.PersistedGuid.Value, device.BusId.Value, ClientContext.ClientAddress,
-                    vboxDevice.InstanceId);
-                var result = PInvoke.RegNotifyChangeKeyValue(attachedKey.Handle, false,
-                    Windows.Win32.System.Registry.REG_NOTIFY_FILTER.REG_NOTIFY_THREAD_AGNOSTIC, cancelEvent.SafeWaitHandle, true);
-                if (result != WIN32_ERROR.ERROR_SUCCESS)
-                {
-                    throw new Win32Exception((int)result, nameof(PInvoke.RegNotifyChangeKeyValue));
-                }
-
+                // Unbind and 'qsiusbd detach' delete the attachment record; SessionMonitor then revokes the session.
+                session.StartClock(SessionRegistry.Settings.MaxDuration);
                 await ServiceProvider.GetRequiredService<AttachedClient>().RunAsync(attachedClientTokenSource.Token);
             }
             finally
             {
                 notification?.Dispose();
 
-                _ = UsbipdRegistry.Instance.SetDeviceAsDetached(device.PersistedGuid.Value);
+                try
+                {
+                    _ = Data.BindStore.SetDeviceAsDetached(device.PersistedGuid.Value);
+                }
+                catch (Exception ex) when (Data.UserStore.IsDatabaseError(ex))
+                {
+                    // Cleared at the next service start; 'qsiusbd list' ignores it once the service is stopped.
+                    Logger.AttachmentRecordNotCleared(ex.Message);
+                }
 
                 ClientContext.AttachedDevice.Dispose();
 
                 Logger.ClientDetach(ClientContext.ClientAddress, busId, device.InstanceId);
-
-                try
+                if (session.EndReason is { } reason)
                 {
-                    // We use the modern way to restart the device, which works much better than the obsolete VBoxUsbMon port cycling.
-                    using var restartingDevice = new RestartingDevice(vboxDevice);
-                    if (mon is not null)
-                    {
-                        await mon.RemoveFilter(filterId);
-                    }
+                    Logger.SessionRevoked(ClientContext.ClientAddress, session.UserName, busId, reason);
                 }
-                catch (ConfigurationManagerException) { }
             }
         }
         catch
@@ -303,10 +501,6 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
 #pragma warning restore CA1031 // Do not catch general exception types
             }
             throw;
-        }
-        finally
-        {
-            mon?.Dispose();
         }
     }
 

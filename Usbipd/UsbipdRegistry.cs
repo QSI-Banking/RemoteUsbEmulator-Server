@@ -1,17 +1,20 @@
 ﻿// SPDX-FileCopyrightText: Microsoft Corporation
+// SPDX-FileCopyrightText: 2026 QSI Banking
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
 using System.Net;
 using System.Security;
-using System.Security.AccessControl;
-using System.Security.Principal;
 using Microsoft.Win32;
 using Usbipd.Automation;
-using Windows.Win32;
 
 namespace Usbipd;
 
+/// <summary>
+/// The registry state of earlier versions (HKLM\SOFTWARE\QSIUSBD). Binds, attachments and users are now in
+/// SQL Server (see <see cref="Data.BindStore"/> and <see cref="Data.UserStore"/>); this is only read by 'qsiusbd db import-registry'.
+/// The installer still records the installation folder here.
+/// </summary>
 sealed class UsbipdRegistry : IDisposable
 {
     public static UsbipdRegistry Instance { get => TestInstance ?? field; } = new(Registry.LocalMachine);
@@ -29,7 +32,7 @@ sealed class UsbipdRegistry : IDisposable
         WritableBaseKey?.Dispose();
     }
 
-    const string RegistryPath = @"SOFTWARE\usbipd-win";
+    const string RegistryPath = @"SOFTWARE\QSIUSBD";
 
     public UsbipdRegistry(RegistryKey parentKey)
     {
@@ -59,9 +62,8 @@ sealed class UsbipdRegistry : IDisposable
     const string AttachedName = "Attached";
     const string BusIdName = "BusId";
     const string IPAddressName = "IPAddress";
-    const string PolicyName = "Policy";
-    const string EffectName = "Effect";
-    const string OperationName = "Operation";
+    const string UsersName = "Users";
+    const string DeviceGuidName = "DeviceGuid";
 
     /// <summary>
     /// <see langword="null"/> if not installed
@@ -80,16 +82,13 @@ sealed class UsbipdRegistry : IDisposable
         return devicesKey.OpenSubKey(guid.ToString("B"), writable);
     }
 
-    RegistryKey GetPolicyKey(bool writable)
+    /// <summary>
+    /// Policy rules are no longer supported; only counted so that 'qsiusbd db import-registry' can say they are skipped.
+    /// </summary>
+    public int CountPolicyRules()
     {
-        return BaseKey(writable).OpenSubKey(PolicyName, writable)
-            ?? throw new UnexpectedResultException("Registry key not found; try reinstalling the software.");
-    }
-
-    RegistryKey? GetPolicyRuleKey(Guid guid, bool writable)
-    {
-        using var devicesKey = GetPolicyKey(writable);
-        return devicesKey.OpenSubKey(guid.ToString("B"), writable);
+        using var policyKey = ReadOnlyBaseKey?.OpenSubKey("Policy", false);
+        return policyKey?.SubKeyCount ?? 0;
     }
 
     public void Persist(string instanceId, string description)
@@ -113,70 +112,6 @@ sealed class UsbipdRegistry : IDisposable
         {
             devicesKey.DeleteSubKeyTree(subKeyName, false);
         }
-    }
-
-    public RegistryKey SetDeviceAsAttached(Guid guid, BusId busId, IPAddress address, string stubInstanceId)
-    {
-        using var key = GetDeviceKey(guid, true)
-            ?? throw new UnexpectedResultException($"{nameof(SetDeviceAsAttached)}: Device key not found");
-        var attached = key.CreateSubKey(AttachedName, true, RegistryOptions.Volatile)
-            ?? throw new UnexpectedResultException($"{nameof(SetDeviceAsAttached)}: Unable to create ${AttachedName} subkey");
-        // Allow users that are logged in on the console to delete the key (detach).
-        var registrySecurity = attached.GetAccessControl(AccessControlSections.All);
-        registrySecurity.AddAccessRule(new RegistryAccessRule(new SecurityIdentifier(WellKnownSidType.WinConsoleLogonSid, null),
-            RegistryRights.Delete, AccessControlType.Allow));
-        // Required for Windows 11 (WinConsoleLogonSid is not enough)
-        registrySecurity.AddAccessRule(new RegistryAccessRule(new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),
-            RegistryRights.Delete, AccessControlType.Allow));
-        attached.SetAccessControl(registrySecurity);
-        try
-        {
-            attached.SetValue(BusIdName, busId);
-            attached.SetValue(IPAddressName, address.ToString());
-            attached.SetValue(InstanceIdName, stubInstanceId);
-            return attached;
-        }
-        catch
-        {
-            attached.Dispose();
-            throw;
-        }
-    }
-
-    static bool RemoveAttachedSubKey(RegistryKey deviceKey)
-    {
-        // .NET does not have this functionality: delete a key to which you have rights while
-        // you do not have rights to the containing key. So, we must use the API directly.
-        // Instead of checking the return value we will check if the Attached key is actually gone.
-        _ = PInvoke.RegDeleteKey(deviceKey.Handle, AttachedName);
-        using var attached = deviceKey.OpenSubKey(AttachedName, false);
-        return attached is null;
-    }
-
-    public bool SetDeviceAsDetached(Guid guid)
-    {
-        using var deviceKey = GetDeviceKey(guid, false);
-        return deviceKey is null || RemoveAttachedSubKey(deviceKey);
-    }
-
-    public bool SetAllDevicesAsDetached()
-    {
-        using var devicesKey = GetDevicesKey(false);
-        var deviceKeyNames = devicesKey?.GetSubKeyNames() ?? [];
-        var failure = false;
-        foreach (var deviceKeyName in deviceKeyNames)
-        {
-            using var deviceKey = devicesKey?.OpenSubKey(deviceKeyName, false);
-            if (deviceKey is null)
-            {
-                continue;
-            }
-            if (!RemoveAttachedSubKey(deviceKey))
-            {
-                failure = true;
-            }
-        }
-        return !failure;
     }
 
     /// <summary>
@@ -283,99 +218,87 @@ sealed class UsbipdRegistry : IDisposable
 
     public bool HasWriteAccess => WritableBaseKey is not null;
 
-    public Guid AddPolicyRule(PolicyRule rule)
+    /// <summary>
+    /// Maps a user (see <see cref="UserNames"/>) to the bind GUID of the device that user may attach.
+    /// Stored as HKLM\SOFTWARE\QSIUSBD\Users\&lt;name&gt;\DeviceGuid. Replaces any existing mapping.
+    /// </summary>
+    public void SetUserDevice(string userName, Guid deviceGuid)
     {
-        if (!rule.IsValid())
+        if (!UserNames.IsValid(userName))
         {
-            throw new ArgumentException("Invalid policy rule", nameof(rule));
+            throw new ArgumentException("Invalid user name", nameof(userName));
         }
-        if (GetPolicyRules().ContainsValue(rule))
-        {
-            throw new ArgumentException("Duplicate policy rule", nameof(rule));
-        }
-        var guid = Guid.NewGuid();
-        using var ruleKey = GetPolicyKey(true).CreateSubKey($"{guid:B}");
-        ruleKey.SetValue(EffectName, rule.Effect.ToString());
-        ruleKey.SetValue(OperationName, rule.Operation.ToString());
-        rule.Save(ruleKey);
-        return guid;
+        using var usersKey = BaseKey(true).CreateSubKey(UsersName, true);
+        using var userKey = usersKey.CreateSubKey(userName, true);
+        userKey.SetValue(DeviceGuidName, deviceGuid.ToString("B"));
     }
 
-    public void RemovePolicyRule(Guid guid)
+    /// <returns><see langword="false"/> if the user did not exist.</returns>
+    public bool RemoveUser(string userName)
     {
-        using var policyKey = GetPolicyKey(true);
-        policyKey.DeleteSubKeyTree(guid.ToString("B"), false);
+        if (!UserNames.IsValid(userName))
+        {
+            return false;
+        }
+        using var usersKey = BaseKey(true).OpenSubKey(UsersName, true);
+        if (usersKey is null)
+        {
+            return false;
+        }
+        using (var userKey = usersKey.OpenSubKey(userName, false))
+        {
+            if (userKey is null)
+            {
+                return false;
+            }
+        }
+        usersKey.DeleteSubKeyTree(userName, false);
+        return true;
     }
 
-    public void RemovePolicyRuleAll()
+    public void RemoveAllUsers()
     {
-        using var policyKey = GetPolicyKey(true);
-        foreach (var subKeyName in policyKey.GetSubKeyNames())
+        using var usersKey = BaseKey(true).OpenSubKey(UsersName, true);
+        if (usersKey is null)
         {
-            policyKey.DeleteSubKeyTree(subKeyName, false);
+            return;
         }
+        foreach (var subKeyName in usersKey.GetSubKeyNames())
+        {
+            usersKey.DeleteSubKeyTree(subKeyName, false);
+        }
+    }
+
+    /// <returns>The bind GUID mapped to the user, or <see langword="null"/>.</returns>
+    public Guid? GetUserDevice(string userName)
+    {
+        if (!UserNames.IsValid(userName))
+        {
+            return null;
+        }
+        using var usersKey = BaseKey(false).OpenSubKey(UsersName, false);
+        using var userKey = usersKey?.OpenSubKey(userName, false);
+        return Guid.TryParseExact(userKey?.GetValue(DeviceGuidName) as string, "B", out var guid) ? guid : null;
     }
 
     /// <summary>
-    /// Enumerates all rules.
-    /// <para>
-    /// This retrieves the entire (valid) registry state; it ignores invalid rules, as well as any duplicates.
-    /// </para>
+    /// Enumerates all valid user mappings; invalid entries are ignored.
     /// </summary>
-    public SortedDictionary<Guid, PolicyRule> GetPolicyRules()
+    public SortedDictionary<string, Guid> GetUserDevices()
     {
-        var guids = new SortedSet<Guid>();
-        using var policyKey = GetPolicyKey(false);
-        foreach (var subKeyName in policyKey.GetSubKeyNames())
+        var users = new SortedDictionary<string, Guid>(UserNames.Comparer);
+        using var usersKey = BaseKey(false).OpenSubKey(UsersName, false);
+        if (usersKey is null)
         {
-            if (Guid.TryParseExact(subKeyName, "B", out var guid))
+            return users;
+        }
+        foreach (var userName in usersKey.GetSubKeyNames())
+        {
+            if (GetUserDevice(userName) is Guid guid)
             {
-                // Sanitize uniqueness.
-                _ = guids.Add(guid);
+                users[userName] = guid;
             }
         }
-
-        var rules = new SortedDictionary<Guid, PolicyRule>();
-        foreach (var guid in guids)
-        {
-            using var ruleKey = GetPolicyRuleKey(guid, false);
-            if (ruleKey is null)
-            {
-                continue;
-            }
-            if (!Enum.TryParse<PolicyRuleEffect>(ruleKey.GetValue(EffectName) as string, true, out var effect))
-            {
-                // Must exist and be a valid enum string.
-                continue;
-            }
-            if (!Enum.TryParse<PolicyRuleOperation>(ruleKey.GetValue(OperationName) as string, true, out var operation))
-            {
-                // Must exist and be a valid enum string.
-                continue;
-            }
-            PolicyRule rule;
-            switch (operation)
-            {
-                case PolicyRuleOperation.AutoBind:
-                    rule = PolicyRuleAutoBind.Load(effect, ruleKey);
-                    break;
-                default:
-                    // Invalid, ignore.
-                    continue;
-            }
-            if (!rule.IsValid())
-            {
-                // Invalid, ignore.
-                continue;
-            }
-            if (rules.ContainsValue(rule))
-            {
-                // Duplicate, ignore.
-                continue;
-            }
-            rules.Add(guid, rule);
-        }
-        // All unique and valid.
-        return rules;
+        return users;
     }
 }

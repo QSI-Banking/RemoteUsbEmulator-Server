@@ -1,10 +1,10 @@
 ﻿// SPDX-FileCopyrightText: 2022 Frans van Dorsselaer
 // SPDX-FileCopyrightText: Microsoft Corporation
+// SPDX-FileCopyrightText: 2026 QSI Banking
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
 using System.Diagnostics;
-using System.Net;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using Usbipd.Automation;
@@ -122,15 +122,26 @@ sealed partial class CommandHandlers : ICommandHandlers
 
 #pragma warning disable CA1849 // Call async methods when in an async method
         var allDevices = DeviceExtensions.GetAll().ToList();
+        // A bind is valid only if it was confirmed in the current run of the service (see BindWatcher).
+        var serviceRunId = Server.IsRunning() ? Data.BindStore.GetServiceRunId() : null;
+        var validBinds = new HashSet<Guid>();
+        if (serviceRunId is not null)
+        {
+            validBinds.UnionWith(Data.BindStore.GetBindInfos().Where(b => b.ConfirmedRunId == serviceRunId).Select(b => b.Guid));
+        }
+        var needsReview = false;
         console.Out.WriteLine("Connected:");
         console.Out.WriteLine($"{"BUSID",-5}  {"VID:PID",-9}  {"DEVICE",-60}  STATE");
         foreach (var device in allDevices.Where(d => d.BusId.HasValue).OrderBy(d => d.BusId.GetValueOrDefault()))
         {
             Debug.Assert(device.BusId.HasValue);
             var state = device.ClientIPAddress is not null ? "Attached"
-                : device.PersistedGuid is not null ? device.IsForced ? "Shared (forced)" : "Shared"
+                : device.PersistedGuid is Guid guid
+                    ? (!device.IsForced ? "Needs bind (driver lost)" : validBinds.Contains(guid) ? "Shared" : "Needs review")
                 : device.BusId.Value.IsIncompatibleHub ? "Incompatible hub"
-                : Policy.IsAutoBindAllowed(device) ? "Allowed" : "Not shared";
+                : device.IsForced ? "Quarantined"
+                : "Not shared";
+            needsReview |= state is "Needs review" or "Needs bind (driver lost)" or "Quarantined";
             console.Out.Write($"{(device.BusId.Value.IsIncompatibleHub ? string.Empty : device.BusId.Value),-5}  ");
             console.Out.Write($"{device.HardwareId,-9}  ");
             console.WriteTruncated(GetDescription(device, usbIds), 60, true);
@@ -153,77 +164,13 @@ sealed partial class CommandHandlers : ICommandHandlers
         }
 
         _ = console.CheckAndReportServerRunning(false);
-        console.ReportIfForceNeeded();
+        if (needsReview)
+        {
+            console.ReportWarning("Devices that need a review or a bind cannot be attached: 'qsiusbd bind --review' confirms shared devices after " +
+                "a service start; a quarantined device (its bind was dropped when it was removed) needs 'qsiusbd bind' or 'qsiusbd unbind'.");
+        }
         return Task.FromResult(ExitCode.Success);
 #pragma warning restore CA1849 // Call async methods when in an async method
-    }
-
-    static ExitCode Bind(BusId busId, bool force, IConsole console)
-    {
-        var device = DeviceExtensions.GetAll().SingleOrDefault(d => d.BusId.HasValue && d.BusId.Value == busId);
-        if (device is null)
-        {
-            console.ReportError($"There is no device with busid '{busId}'.");
-            return ExitCode.Failure;
-        }
-        if (device.PersistedGuid.HasValue && (force == device.IsForced))
-        {
-            // Not an error, just let the user know they just executed a no-op.
-            console.ReportInfo($"Device with busid '{busId}' was already shared.");
-            if (!device.IsForced)
-            {
-                console.ReportIfForceNeeded();
-            }
-            return ExitCode.Success;
-        }
-        if (!CheckWriteAccess(console))
-        {
-            return ExitCode.AccessDenied;
-        }
-        if (!device.PersistedGuid.HasValue)
-        {
-            UsbipdRegistry.Instance.Persist(device.InstanceId, device.Description);
-        }
-        if (!force)
-        {
-            // Do not warn that force may be needed if the user is actually using --force.
-            console.ReportIfForceNeeded();
-        }
-        if (force != device.IsForced)
-        {
-            // Switch driver.
-            if (WindowsDevice.TryCreate(device.InstanceId, out var windowsDevice))
-            {
-                if (force ? DriverTools.ForceVBoxDriver(windowsDevice) : DriverTools.UnforceVBoxDriver(windowsDevice))
-                {
-                    console.ReportRebootRequired();
-                }
-            }
-        }
-        _ = console.CheckAndReportServerRunning(false);
-        return ExitCode.Success;
-    }
-
-    Task<ExitCode> ICommandHandlers.Bind(BusId busId, bool force, IConsole console, CancellationToken cancellationToken)
-    {
-        if (!CheckInstalled(console))
-        {
-            return Task.FromResult(ExitCode.Failure);
-        }
-
-        return Task.FromResult(Bind(busId, force, console));
-    }
-
-    Task<ExitCode> ICommandHandlers.Bind(VidPid vidPid, bool force, IConsole console, CancellationToken cancellationToken)
-    {
-        if (!CheckInstalled(console))
-        {
-            return Task.FromResult(ExitCode.Failure);
-        }
-
-        return GetBusIdByHardwareId(vidPid, console) is BusId busId
-            ? Task.FromResult(Bind(busId, force, console))
-            : Task.FromResult(ExitCode.Failure);
     }
 
     Task<ExitCode> ICommandHandlers.Unbind(BusId busId, IConsole console, CancellationToken cancellationToken)
@@ -239,7 +186,8 @@ sealed partial class CommandHandlers : ICommandHandlers
             console.ReportError($"There is no device with busid '{busId}'.");
             return Task.FromResult(ExitCode.Failure);
         }
-        if (device.PersistedGuid is null)
+        // A device that still has the VBoxUSB driver without a bind is quarantined (its bind was dropped); unbind releases it.
+        if (device.PersistedGuid is null && !device.IsForced)
         {
             // Not an error, just let the user know they just executed a no-op.
             console.ReportInfo($"Device with busid '{busId}' was already not shared.");
@@ -249,7 +197,10 @@ sealed partial class CommandHandlers : ICommandHandlers
         {
             return Task.FromResult(ExitCode.AccessDenied);
         }
-        UsbipdRegistry.Instance.StopSharingDevice(device.PersistedGuid.Value);
+        if (device.PersistedGuid is not null)
+        {
+            Data.BindStore.StopSharingDevice(device.PersistedGuid.Value);
+        }
         if (WindowsDevice.TryCreate(device.InstanceId, out var windowsDevice))
         {
             if (DriverTools.UnforceVBoxDriver(windowsDevice))
@@ -287,7 +238,8 @@ sealed partial class CommandHandlers : ICommandHandlers
         {
             if (device.PersistedGuid is not null)
             {
-                UsbipdRegistry.Instance.StopSharingDevice(device.PersistedGuid.Value);
+                Data.BindStore.StopSharingDevice(device.PersistedGuid.Value);
+                ReportUsersOfUnboundDevice(device.InstanceId, console);
             }
             if (WindowsDevice.TryCreate(device.InstanceId, out var windowsDevice))
             {
@@ -324,7 +276,7 @@ sealed partial class CommandHandlers : ICommandHandlers
             return Task.FromResult(ExitCode.Failure);
         }
 
-        var device = UsbipdRegistry.Instance.GetBoundDevices().SingleOrDefault(d => d.PersistedGuid.HasValue && d.PersistedGuid.Value == guid);
+        var device = Data.BindStore.GetBoundDevices().SingleOrDefault(d => d.PersistedGuid.HasValue && d.PersistedGuid.Value == guid);
         if (device is null)
         {
             console.ReportError($"There is no device with guid '{guid:D}'.");
@@ -358,7 +310,19 @@ sealed partial class CommandHandlers : ICommandHandlers
         {
             return Task.FromResult(ExitCode.AccessDenied);
         }
-        UsbipdRegistry.Instance.StopSharingAllDevices();
+        // Also run by the uninstaller (as SYSTEM): restore the drivers even if the database cannot be changed.
+        try
+        {
+            Data.BindStore.StopSharingAllDevices();
+            if (Data.UserStore.TryGetUsersOfDevice(null).Count > 0)
+            {
+                console.ReportWarning("User mappings are kept; attach fails for those users until their devices are shared again. Use 'qsiusbd user list'.");
+            }
+        }
+        catch (Exception ex) when (Data.UserStore.IsDatabaseError(ex))
+        {
+            console.ReportWarning($"The binds could not be removed from the database ({ex.Message}); they are kept. The drivers are restored anyway.");
+        }
         var reboot = false;
         var driverError = false;
         foreach (var device in WindowsDevice.GetAll(DriverDetails.Instance.ClassGuid, false)
@@ -389,52 +353,6 @@ sealed partial class CommandHandlers : ICommandHandlers
         return Task.FromResult(ExitCode.Success);
     }
 
-    async Task<ExitCode> ICommandHandlers.AttachWsl(BusId busId, bool autoAttach, bool unplugged, string? distribution, IPAddress? hostAddress,
-        IConsole console, CancellationToken cancellationToken)
-    {
-        if (!CheckInstalled(console))
-        {
-            return ExitCode.Failure;
-        }
-
-        var device = DeviceExtensions.GetAll().SingleOrDefault(d => d.BusId.HasValue && d.BusId.Value == busId);
-        if (device is null)
-        {
-            if (!autoAttach || !unplugged)
-            {
-                console.ReportError($"There is no device with busid '{busId}'.");
-                return ExitCode.Failure;
-            }
-            // user requested auto-attach, even if a device is currently not plugged in
-        }
-        else
-        {
-            if (!device.PersistedGuid.HasValue && !Policy.IsAutoBindAllowed(device))
-            {
-                console.ReportError($"Device is not shared; run 'usbipd bind --busid {busId}' as administrator first.");
-                return ExitCode.Failure;
-            }
-            // We allow auto-attach on devices that are already attached.
-            if (!autoAttach && (device.ClientIPAddress is not null))
-            {
-                console.ReportError($"Device with busid '{busId}' is already attached to a client.");
-                return ExitCode.Failure;
-            }
-        }
-
-        return console.CheckAndReportServerRunning(true)
-            ? await Wsl.Attach(busId, autoAttach, distribution, hostAddress, console, cancellationToken)
-            : ExitCode.Failure;
-    }
-
-    async Task<ExitCode> ICommandHandlers.AttachWsl(VidPid vidPid, bool autoAttach, string? distribution, IPAddress? hostAddress,
-        IConsole console, CancellationToken cancellationToken)
-    {
-        return GetBusIdByHardwareId(vidPid, console) is BusId busId
-            ? await ((ICommandHandlers)this).AttachWsl(busId, autoAttach, false, distribution, hostAddress, console, cancellationToken)
-            : ExitCode.Failure;
-    }
-
     static ExitCode Detach(IEnumerable<Device> devices, IConsole console)
     {
         if (!CheckInstalled(console))
@@ -442,8 +360,14 @@ sealed partial class CommandHandlers : ICommandHandlers
             return ExitCode.Failure;
         }
 
+        var deviceList = devices.ToList();
+        if (deviceList.Any(d => d.PersistedGuid.HasValue && d.ClientIPAddress is not null) && !CheckWriteAccess(console))
+        {
+            return ExitCode.AccessDenied;
+        }
+
         var error = false;
-        foreach (var device in devices)
+        foreach (var device in deviceList)
         {
             if (!device.PersistedGuid.HasValue || device.ClientIPAddress is null)
             {
@@ -451,9 +375,17 @@ sealed partial class CommandHandlers : ICommandHandlers
                 console.ReportInfo($"Device with busid '{device.BusId}' was already not attached.");
                 continue;
             }
-            if (!UsbipdRegistry.Instance.SetDeviceAsDetached(device.PersistedGuid.Value))
+            try
             {
-                console.ReportError($"Failed to detach device with busid '{device.BusId}'.");
+                // The service detaches the device when it sees the record is gone (within a few seconds).
+                if (Data.BindStore.SetDeviceAsDetached(device.PersistedGuid.Value))
+                {
+                    console.ReportInfo($"Detach requested for device with busid '{device.BusId}'.");
+                }
+            }
+            catch (Exception ex) when (Data.UserStore.IsDatabaseError(ex))
+            {
+                console.ReportError($"Failed to detach device with busid '{device.BusId}': {ex.Message}");
                 error = true;
             }
         }
@@ -499,9 +431,19 @@ sealed partial class CommandHandlers : ICommandHandlers
             return Task.FromResult(ExitCode.Failure);
         }
 
-        if (!UsbipdRegistry.Instance.SetAllDevicesAsDetached())
+        if (!CheckWriteAccess(console))
         {
-            console.ReportError($"Failed to detach one or more devices.");
+            return Task.FromResult(ExitCode.AccessDenied);
+        }
+
+        try
+        {
+            // The service detaches the devices when it sees the records are gone (within a few seconds).
+            Data.BindStore.SetAllDevicesAsDetached();
+        }
+        catch (Exception ex) when (Data.UserStore.IsDatabaseError(ex))
+        {
+            console.ReportError($"Failed to detach the devices: {ex.Message}");
             return Task.FromResult(ExitCode.Failure);
         }
         return Task.FromResult(ExitCode.Success);
@@ -530,99 +472,5 @@ sealed partial class CommandHandlers : ICommandHandlers
 
         await console.Out.WriteAsync(json);
         return ExitCode.Success;
-    }
-
-    Task<ExitCode> ICommandHandlers.PolicyAdd(PolicyRule rule, IConsole console, CancellationToken cancellationToken)
-    {
-        if (!CheckInstalled(console))
-        {
-            return Task.FromResult(ExitCode.Failure);
-        }
-
-        if (UsbipdRegistry.Instance.GetPolicyRules().FirstOrDefault(r => r.Value == rule) is var existingRule && existingRule.Key != default)
-        {
-            console.ReportError($"Policy rule already exists with guid '{existingRule.Key:D}'.");
-            return Task.FromResult(ExitCode.Failure);
-        }
-
-        if (!CheckWriteAccess(console))
-        {
-            return Task.FromResult(ExitCode.AccessDenied);
-        }
-
-        var guid = UsbipdRegistry.Instance.AddPolicyRule(rule);
-        console.ReportInfo($"Policy rule created with guid '{guid:D}'.");
-        return Task.FromResult(ExitCode.Success);
-    }
-
-    Task<ExitCode> ICommandHandlers.PolicyList(IConsole console, CancellationToken cancellationToken)
-    {
-        if (!CheckInstalled(console))
-        {
-            return Task.FromResult(ExitCode.Failure);
-        }
-
-#pragma warning disable CA1849 // Call async methods when in an async method
-        var policyRules = UsbipdRegistry.Instance.GetPolicyRules();
-        console.Out.WriteLine("Policy rules:");
-        console.Out.WriteLine($"{"GUID",-36}  {"EFFECT",-6}  {"OPERATION",-9}  {"BUSID",-5}  {"VID:PID",-9}");
-        foreach (var rule in policyRules)
-        {
-            console.Out.Write($"{rule.Key,-36}  ");
-            console.Out.Write($"{rule.Value.Effect,-6}  ");
-            console.Out.Write($"{rule.Value.Operation,-9}  ");
-            switch (rule.Value.Operation)
-            {
-                case PolicyRuleOperation.AutoBind:
-                    var autoBind = (PolicyRuleAutoBind)rule.Value;
-                    console.Out.Write($"{(autoBind.BusId.HasValue ? autoBind.BusId.Value : string.Empty),-5}  ");
-                    console.Out.Write($"{(autoBind.HardwareId.HasValue ? autoBind.HardwareId.Value : string.Empty),-9}");
-                    break;
-                default:
-                    throw new UnexpectedResultException();
-            }
-            console.Out.WriteLine();
-        }
-        console.Out.WriteLine();
-        return Task.FromResult(ExitCode.Success);
-#pragma warning restore CA1849 // Call async methods when in an async method
-    }
-
-    Task<ExitCode> ICommandHandlers.PolicyRemove(Guid guid, IConsole console, CancellationToken cancellationToken)
-    {
-        if (!CheckInstalled(console))
-        {
-            return Task.FromResult(ExitCode.Failure);
-        }
-
-        if (!UsbipdRegistry.Instance.GetPolicyRules().ContainsKey(guid))
-        {
-            console.ReportError($"There is no policy rule with guid '{guid:D}'.");
-            return Task.FromResult(ExitCode.Failure);
-        }
-
-        if (!CheckWriteAccess(console))
-        {
-            return Task.FromResult(ExitCode.AccessDenied);
-        }
-
-        UsbipdRegistry.Instance.RemovePolicyRule(guid);
-        return Task.FromResult(ExitCode.Success);
-    }
-
-    Task<ExitCode> ICommandHandlers.PolicyRemoveAll(IConsole console, CancellationToken cancellationToken)
-    {
-        if (!CheckInstalled(console))
-        {
-            return Task.FromResult(ExitCode.Failure);
-        }
-
-        if (!CheckWriteAccess(console))
-        {
-            return Task.FromResult(ExitCode.AccessDenied);
-        }
-
-        UsbipdRegistry.Instance.RemovePolicyRuleAll();
-        return Task.FromResult(ExitCode.Success);
     }
 }
