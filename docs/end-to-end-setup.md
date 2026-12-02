@@ -30,21 +30,21 @@ The server keeps users, shared devices, allowed client certificates and the audi
 1. Download the Express installer from Microsoft (search "SQL Server Express download"; this guide used `SQL2022-SSEI-Expr.exe`, which now installs SQL Server 2025 Express) and run it.
 2. Choose **Basic**.
 
-![SQL Server Express installer: Basic](images/srv-sql-01.png)
+![SQL Server Express installer: Basic](/pid/qsiusbd/srv-sql-01.png)
 
 3. Read the license terms and choose **Accept**.
 
-![SQL Server Express license terms](images/srv-sql-02.png)
+![SQL Server Express license terms](/pid/qsiusbd/srv-sql-02.png)
 
 4. Keep the install location and choose **Install**. The installer downloads about 730 MB and installs; it took about 6 minutes here.
 
-![SQL Server Express install location](images/srv-sql-03.png)
+![SQL Server Express install location](/pid/qsiusbd/srv-sql-03.png)
 
-![SQL Server Express installing](images/srv-sql-05.png)
+![SQL Server Express installing](/pid/qsiusbd/srv-sql-05.png)
 
 5. When it says **Installation has completed successfully**, note the instance name, `SQLEXPRESS`, and choose **Close**. The instance is `.\SQLEXPRESS` from now on. The installer also installs `sqlcmd`, used in part 5.
 
-![SQL Server Express installation completed](images/srv-sql-06.png)
+![SQL Server Express installation completed](/pid/qsiusbd/srv-sql-06.png)
 
 ## 2. Server: certificates
 
@@ -113,7 +113,7 @@ Mode                 LastWriteTime         Length Name
 608D35EEF30A1BB4BF167FBFCCA283EF8AD0B8B2
 ```
 
-![Certificates created in PowerShell](images/srv-cert-02.png)
+![Certificates created in PowerShell](/pid/qsiusbd/srv-cert-02.png)
 
 You now have, in `C:\certs`: `qsi-test-ca.cer` and `qsi-client.pfx` for the client PC, and `qsi-client.cer` for part 6. Copy the first two to the client PC (a USB stick or a file share).
 
@@ -151,7 +151,7 @@ PrincipalSource : Local
 ObjectClass     : User
 ```
 
-![Operators group and member created](images/srv-group-02.png)
+![Operators group and member created](/pid/qsiusbd/srv-group-02.png)
 
 - The password must meet the Windows complexity rules and must not contain the account's name or parts of its full name. Here `New-LocalUser` first refused a password containing "Operator" ("does not meet the length, complexity, or history requirements").
 - Members sign in with an interactive logon, so they need "Allow log on locally" on the server. Members of `Users` have it by default.
@@ -162,29 +162,29 @@ Run `QSIUSBD_1.0.0_x64.msi` as an administrator (double-click it and accept the 
 
 1. **Install QSIUSBD**: choose **Next**.
 
-![QSIUSBD setup: welcome](images/srv-msi-01.png)
+![QSIUSBD setup: welcome](/pid/qsiusbd/srv-msi-01.png)
 
 2. **Connection settings**: keep TLS port `3241` and the session limit `10` minutes unless you need otherwise. Open **Server certificate** and pick the server certificate from part 2 (`qsi-server`); the list shows every certificate in Local Computer > Personal that has a private key.
 
-![QSIUSBD setup: choosing the server certificate](images/srv-msi-03.png)
+![QSIUSBD setup: choosing the server certificate](/pid/qsiusbd/srv-msi-03.png)
 
 3. Open **CA that issues client certificates** and pick the CA (`QSI USB Test CA`). The list shows every certificate in Trusted Root and Intermediate, so check the name.
 
-![QSIUSBD setup: choosing the client CA](images/srv-msi-04.png)
+![QSIUSBD setup: choosing the client CA](/pid/qsiusbd/srv-msi-04.png)
 
 4. Check both choices and choose **Next**.
 
-![QSIUSBD setup: connection settings filled in](images/srv-msi-05.png)
+![QSIUSBD setup: connection settings filled in](/pid/qsiusbd/srv-msi-05.png)
 
 5. **Database**: enter the SQL Server instance (`.\SQLEXPRESS`), keep the database name `usbipd`, and enter the administrators group from part 3 as `COMPUTER\group` or `DOMAIN\group` (here `QSI-SERVER\QSI USB Operators`). With SQL Server Express on the server itself, tick **Trust the SQL Server certificate**: Express uses a self-signed certificate and the connection fails without it. Leave it unticked for a SQL Server with a trusted certificate. Choose **Install**.
 
-![QSIUSBD setup: database page filled in](images/srv-msi-07.png)
+![QSIUSBD setup: database page filled in](/pid/qsiusbd/srv-msi-07.png)
 
-![QSIUSBD setup: installing](images/srv-msi-08.png)
+![QSIUSBD setup: installing](/pid/qsiusbd/srv-msi-08.png)
 
 6. **Completed**: choose **Close**.
 
-![QSIUSBD setup: completed](images/srv-msi-09.png)
+![QSIUSBD setup: completed](/pid/qsiusbd/srv-msi-09.png)
 
 The installer adds the `qsiusbd` service (QSI USB Device Host), the VirtualBox USB drivers it uses, a firewall rule for the TLS port and `qsiusbd` on the PATH. **Open a new PowerShell window** (as administrator) so it finds `qsiusbd`, and check the service:
 
@@ -250,9 +250,9 @@ qsiusbd db migrate
 
 A **Windows Security** dialog asks for the credentials of a member of the administrators group. Enter the member's user name (`qsi-operator`) and password, and choose **OK**. Every change in part 6 shows the same dialog.
 
-![Sign-in dialog for a member of the administrators group](images/srv-migrate-03.png)
+![Sign-in dialog for a member of the administrators group](/pid/qsiusbd/srv-migrate-03.png)
 
-![Sign-in dialog filled in](images/srv-migrate-04.png)
+![Sign-in dialog filled in](/pid/qsiusbd/srv-migrate-04.png)
 
 Output:
 
@@ -328,7 +328,7 @@ GUID                                  DEVICE
 qsiusbd bind --busid 1-2
 ```
 
-![Sign-in dialog for qsiusbd bind](images/srv-bind-dialog.png)
+![Sign-in dialog for qsiusbd bind](/pid/qsiusbd/srv-bind-dialog.png)
 
 ```
 qsiusbd: info: Device with busid '1-2' is shared: QEMU USB HARDDRIVE.
@@ -346,7 +346,7 @@ qsiusbd: info: Device with busid '1-2' is shared: QEMU USB HARDDRIVE.
 qsiusbd user add --name alice --busid 1-2
 ```
 
-![QR code and secret for the new user](images/srv-user-add-01.png)
+![QR code and secret for the new user](/pid/qsiusbd/srv-user-add-01.png)
 
 Scan the QR code with the user's authenticator app (or type the secret into it), then press **Enter**; the secret is removed from the screen and is never shown again. Do this with the user present: anyone who sees the secret can generate their codes. If the phone is lost later, run `qsiusbd user otp reset --name alice`.
 
@@ -372,7 +372,7 @@ BUSID  VID:PID    DEVICE                                                        
 1-5    0627:0001  USB Input Device                                              Not shared
 ```
 
-![qsiusbd user list and list after adding the user](images/srv-user-add-02.png)
+![qsiusbd user list and list after adding the user](/pid/qsiusbd/srv-user-add-02.png)
 
 The server is ready. After every restart of the service or the server, run `qsiusbd bind --review` (after a server restart every device needs `qsiusbd unbind` and `qsiusbd bind` again: a device could have been swapped while the server was off).
 
@@ -391,7 +391,7 @@ The operation completed successfully.
 
 After the restart, the desktop shows **Test Mode** in the bottom right corner.
 
-![Client desktop showing Test Mode](images/cli-testsign-02.png)
+![Client desktop showing Test Mode](/pid/qsiusbd/cli-testsign-02.png)
 
 If `bcdedit` says the value is protected by Secure Boot policy, turn Secure Boot off in the firmware first. `Confirm-SecureBootUEFI` shows whether it is on (`True`); on a PC that boots without UEFI it reports "Cmdlet not supported on this platform", which also means no Secure Boot.
 
@@ -416,7 +416,7 @@ Thumbprint                                Subject
 608D35EEF30A1BB4BF167FBFCCA283EF8AD0B8B2  CN=qsi-client, O=QSI
 ```
 
-![Client certificates imported](images/cli-certs-01.png)
+![Client certificates imported](/pid/qsiusbd/cli-certs-01.png)
 
 Once imported, delete the `.pfx` from `C:\certs`: it holds the PC's private key.
 
@@ -443,45 +443,45 @@ Run `QSIUSB-0.9.8.2-x64-release.exe` as an administrator (double-click it and ac
 
 1. **Welcome**: choose **Next**.
 
-![QSIUSB setup: welcome](images/cli-setup-01.png)
+![QSIUSB setup: welcome](/pid/qsiusbd/cli-setup-01.png)
 
 2. **License Agreement**: read it, keep **I accept the agreement**, choose **Next**.
 
-![QSIUSB setup: license agreement](images/cli-setup-02.png)
+![QSIUSB setup: license agreement](/pid/qsiusbd/cli-setup-02.png)
 
 3. **Select Destination Location**: keep `C:\Program Files\QSIUSB`, choose **Next**.
 
-![QSIUSB setup: destination](images/cli-setup-03.png)
+![QSIUSB setup: destination](/pid/qsiusbd/cli-setup-03.png)
 
 4. **Select Components**: keep **Full installation**. Main Files and Client are required; GUI, the SDK and the debug files are optional. Choose **Next**.
 
-![QSIUSB setup: components](images/cli-setup-04.png)
+![QSIUSB setup: components](/pid/qsiusbd/cli-setup-04.png)
 
 5. **USB/IP server**: enter the server's address (`192.168.77.10`, or its host name) and the server certificate name, which must match the DNS name in the server certificate (`qsi-server`). Keep port `3241`. The SHA-256 pin is optional: with it, only that exact server certificate is accepted. Choose **Next**.
 
-![QSIUSB setup: server settings filled in](images/cli-setup-06.png)
+![QSIUSB setup: server settings filled in](/pid/qsiusbd/cli-setup-06.png)
 
 6. **Client certificate**: pick this PC's certificate from part 7 (`qsi-client`, issued by `QSI USB Test CA`) and choose **Next**. The list shows the certificates in Local Computer > Personal that have a private key.
 
-![QSIUSB setup: client certificate](images/cli-setup-07.png)
+![QSIUSB setup: client certificate](/pid/qsiusbd/cli-setup-07.png)
 
 7. **Select Start Menu Folder** and **Select Additional Tasks**: keep the defaults (the Visual C++ Redistributable is needed), choose **Next** on each.
 
-![QSIUSB setup: Start Menu folder](images/cli-setup-08.png)
+![QSIUSB setup: Start Menu folder](/pid/qsiusbd/cli-setup-08.png)
 
-![QSIUSB setup: additional tasks](images/cli-setup-09.png)
+![QSIUSB setup: additional tasks](/pid/qsiusbd/cli-setup-09.png)
 
 8. **Ready to Install**: choose **Install**.
 
-![QSIUSB setup: ready to install](images/cli-setup-10.png)
+![QSIUSB setup: ready to install](/pid/qsiusbd/cli-setup-10.png)
 
 9. Windows asks twice whether to install driver software it cannot verify, once for each driver (the drivers are test-signed). Choose **Install this driver software anyway** both times.
 
-![Windows Security: driver publisher cannot be verified](images/cli-setup-11-6.png)
+![Windows Security: driver publisher cannot be verified](/pid/qsiusbd/cli-setup-11-6.png)
 
 10. **Completing the QSIUSB Setup Wizard**: keep **Yes, restart the computer now** and choose **Finish**. Windows restarts.
 
-![QSIUSB setup: completing, restart](images/cli-setup-13-5.png)
+![QSIUSB setup: completing, restart](/pid/qsiusbd/cli-setup-13-5.png)
 
 Silent install, with the same choices (`/CLIENTCERT` is the client certificate's thumbprint):
 
@@ -501,7 +501,7 @@ The user attaches the device with their user name and the current 6-digit code f
 qsiusb attach --user alice
 ```
 
-![qsiusb attach asking for the one-time password](images/cli-attach-01.png)
+![qsiusb attach asking for the one-time password](/pid/qsiusbd/cli-attach-01.png)
 
 ```
 One-time password:
@@ -527,7 +527,7 @@ Port 31: device in use at Super Speed(5000Mbps)
 
 The device now works as if it were plugged into the client; this USB stick appears in Explorer as drive D:.
 
-![The shared USB stick in Explorer on the client](images/cli-explorer.png)
+![The shared USB stick in Explorer on the client](/pid/qsiusbd/cli-explorer.png)
 
 On the server, `qsiusbd list` shows it as attached, and the log records who took it:
 
@@ -554,7 +554,7 @@ On the server the device is `Shared` again, and the log says `Client 192.168.77.
 
 **If the attach is refused** with "Your device cannot be attached until an administrator checks it on the server", the qsiusbd service has restarted since the device was shared. On the server, run `qsiusbd bind --review`, sign in, check the device's details and answer `y`:
 
-![qsiusbd bind --review asking to share the device again](images/srv-review-01.png)
+![qsiusbd bind --review asking to share the device again](/pid/qsiusbd/srv-review-01.png)
 
 ```
 qsiusbd: info: Confirmed: QEMU USB HARDDRIVE.
