@@ -111,7 +111,7 @@ $all = 1..101 | ForEach-Object { try { Open-Idle } catch { "refused: $_" } }; $a
 | 5.7 | Simulate a replug the service did not see (as happens to a device in an error state): `UPDATE usbipd.Binds SET ArrivedUtc = DATEADD(second, -30, ArrivedUtc)` for the bound device; attach | Refused: unplugged and plugged in again; bind dropped; `list` shows it Quarantined |
 | 5.8 | `Restart-Service qsiusbd`; attach | `list`: Needs review; client gets "cannot be attached until an administrator checks it" |
 | 5.9 | `qsiusbd bind --review`, confirm | Shared; attach works |
-| 5.10 | Reboot the server | Same as 5.8 and 5.9 |
+| 5.10 | Reboot the server; `bind --review` | Refused: unplugged and plugged in again (a reboot re-detects every device, and a device could have been swapped while the server was off); `unbind` and `bind` share it again |
 | 5.11 | Stop the service; unplug and replug the same device; start; `bind --review` | Refused: unplugged and plugged in again since it was bound |
 | 5.12 | Stop the service; swap the serial-less device for a different device in the same port; start; `bind --review` | Refused: descriptors differ, or unplugged and plugged in again |
 | 5.13 | `bind --review --yes` with one matching and one missing device | The matching one confirmed, the missing one refused; non-zero exit code |

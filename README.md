@@ -156,7 +156,9 @@ Device states in `qsiusbd list`:
   the client certificate. Clients never reconnect by themselves; a new session needs a new code.
 - **Binds** are valid only while the service watches the device without a break: any unplug, move or re-enumeration
   drops the bind, every service start requires a review, and every attach checks the device against what was recorded
-  at bind time (port and a fingerprint of its USB descriptors).
+  at bind time (port and a fingerprint of its USB descriptors). After a reboot of the server every device counts as
+  plugged in again, so each one needs `qsiusbd unbind` and `qsiusbd bind`: a device could have been swapped while the
+  server was off.
 - **Administration** requires an elevated window and, for every change, a sign-in by a member of the administrators
   group (`qsiusbd:Admin:Group`). Without that setting, or if the group does not exist, every change is refused. The
   database connection runs as the person who signed in, and every change is written to `usbipd.AdminAudit`.
