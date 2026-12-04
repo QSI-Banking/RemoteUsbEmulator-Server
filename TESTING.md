@@ -29,7 +29,7 @@ Each test: **steps**, then the **expected** result. A test fails if anything els
 
 | # | Steps | Expected |
 |---|---|---|
-| 1.1 | Install the server MSI interactively; fill in the TLS and database pages, including the administrators group | Service `qsiusbd` running; `appsettings.json` has the values, including `qsiusbd:Admin:Group`; firewall rule for the port |
+| 1.1 | Install the server MSI interactively; fill in the TLS and database pages, including the administrators group | Service `qsiusbd` running; `appsettings.json` has the values, including `qsiusbd:Admin:Group`; no firewall rule `qsiusbd` with the firewall box unticked, an inbound rule for the TLS port with it ticked (`Get-NetFirewallRule -DisplayName qsiusbd`) |
 | 1.2 | Install the server MSI silently with all properties | Same as 1.1 |
 | 1.3 | `qsiusbd db migrate` twice | Applies migrations, then reports the schema is up to date; roles exist both times |
 | 1.4 | Set a wrong server certificate thumbprint in `appsettings.json`, restart the service | Service does not start; the event log names the setting |
