@@ -35,7 +35,7 @@ public static class CustomActions
     /// <summary>
     /// Presets TLS_PORT, TLS_SERVER_CERT, TLS_CLIENT_CA, SESSION_MAX_MINUTES and the SQL_* properties from an existing appsettings.json,
     /// unless they were passed on the command line. Runs in both the UI and the execute sequence,
-    /// so a silent upgrade keeps the current settings and the firewall rule keeps the current port.
+    /// so a silent upgrade keeps the current settings (and an optional firewall rule the current port).
     /// </summary>
     [CustomAction]
     public static ActionResult ReadTlsSettings(Session session)

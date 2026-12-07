@@ -374,17 +374,20 @@ SPDX-License-Identifier: GPL-3.0-only
                 <Control Id="SessionLabel" Type="Text" X="200" Y="104" Width="95" Height="13" TabSkip="yes" Text="{\Caption}Session &amp;limit (minutes):" />
                 <Control Id="SessionMinutes" Type="Edit" X="295" Y="102" Width="45" Height="15" Property="SESSION_MAX_MINUTES" Integer="yes" />
 
-                <Control Id="ServerCertLabel" Type="Text" X="30" Y="124" Width="310" Height="13" TabSkip="yes"
+                <Control Id="ServerCertLabel" Type="Text" X="30" Y="122" Width="310" Height="13" TabSkip="yes"
                     Text="{\Caption}&amp;Server certificate (Local Computer, Personal store, with private key):" />
-                <Control Id="ServerCert" Type="ComboBox" X="30" Y="137" Width="310" Height="16" Property="TLS_SERVER_CERT" ComboList="yes" Sorted="no" />
+                <Control Id="ServerCert" Type="ComboBox" X="30" Y="134" Width="310" Height="16" Property="TLS_SERVER_CERT" ComboList="yes" Sorted="no" />
 
-                <Control Id="ClientCaLabel" Type="Text" X="30" Y="160" Width="310" Height="13" TabSkip="yes"
+                <Control Id="ClientCaLabel" Type="Text" X="30" Y="154" Width="310" Height="13" TabSkip="yes"
                     Text="{\Caption}&amp;CA that issues client certificates (Trusted Root or Intermediate):" />
-                <Control Id="ClientCa" Type="ComboBox" X="30" Y="173" Width="310" Height="16" Property="TLS_CLIENT_CA" ComboList="yes" Sorted="no" />
+                <Control Id="ClientCa" Type="ComboBox" X="30" Y="166" Width="310" Height="16" Property="TLS_CLIENT_CA" ComboList="yes" Sorted="no" />
+
+                <Control Id="Firewall" Type="CheckBox" X="30" Y="186" Width="310" Height="15" Property="FIREWALL_RULE" CheckBoxValue="1"
+                    Text="{\Caption}Add a Windows &amp;Firewall rule that allows the TLS port" />
 
                 <Control
-                    Id="Hint" Type="Text" X="30" Y="196" Width="310" Height="34" TabSkip="yes" NoPrefix="yes"
-                    Text="{\Caption}Import the certificates into the Local Computer stores first. Silent install: TLS_PORT, TLS_SERVER_CERT and TLS_CLIENT_CA (thumbprints), SESSION_MAX_MINUTES (1-1440)."
+                    Id="Hint" Type="Text" X="30" Y="203" Width="310" Height="30" TabSkip="yes" NoPrefix="yes"
+                    Text="{\Caption}Import the certificates into the Local Computer stores first. Silent install: TLS_PORT, TLS_SERVER_CERT and TLS_CLIENT_CA (thumbprints), SESSION_MAX_MINUTES (1-1440), FIREWALL_RULE=1."
                     />
             </Dialog>
 

@@ -39,7 +39,9 @@ sequenceDiagram
   - a **CA** that issues the client certificates (Trusted Root or Intermediate store);
   - a **server certificate** with its private key (Personal store), whose DNS name the clients will use;
   - one **client certificate** per client PC, issued by that CA, with the Client Authentication purpose.
-- One inbound TCP port (default 3241); the installer adds the firewall rule.
+- One inbound TCP port (default 3241) open from the client PCs. The installer adds a Windows Firewall rule for it only
+  when asked (the check box on the Connection settings page, or `FIREWALL_RULE=1`); otherwise the network
+  administrators open the port.
 
 <details>
 <summary>Creating test certificates (development only)</summary>
@@ -81,11 +83,12 @@ Run `QSIUSBD_<version>_x64.msi` as an administrator. Its pages:
 | | Session limit (minutes) | Hard limit per attach, 1 to 1440. Default 10. |
 | | Server certificate | From Local Computer > Personal, with private key. |
 | | Client certificate CA | The CA that issues client certificates. |
+| | Add a Windows Firewall rule | Off by default. Adds an inbound rule for the TLS port. |
 | Database | SQL Server, Database | For example `.\SQLEXPRESS` and `usbipd`. |
 | | Administrators group | The existing Windows group whose members may make changes, for example `CORP\QSI USB Operators`. The network administrator creates it. |
 | | Trust the SQL Server certificate | Development only. |
 
-Silent install: `msiexec /i QSIUSBD_<version>_x64.msi /qn TLS_PORT=3241 TLS_SERVER_CERT=<thumbprint> TLS_CLIENT_CA=<thumbprint> SESSION_MAX_MINUTES=10 SQL_SERVER=.\SQLEXPRESS SQL_DATABASE=usbipd SQL_TRUST_SERVER_CERT=0 ADMIN_GROUP="CORP\QSI USB Operators"`
+Silent install: `msiexec /i QSIUSBD_<version>_x64.msi /qn TLS_PORT=3241 TLS_SERVER_CERT=<thumbprint> TLS_CLIENT_CA=<thumbprint> SESSION_MAX_MINUTES=10 SQL_SERVER=.\SQLEXPRESS SQL_DATABASE=usbipd SQL_TRUST_SERVER_CERT=0 ADMIN_GROUP="CORP\QSI USB Operators"` (add `FIREWALL_RULE=1` for the firewall rule)
 
 To change settings later, edit `appsettings.json` and restart the service, or uninstall and install again.
 

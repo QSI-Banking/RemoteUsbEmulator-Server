@@ -18,18 +18,7 @@ SPDX-License-Identifier: GPL-3.0-only
             and firewall rule do not use the '-win' postfix.
             -->
             <Component Id="qsiusbd.exe">
-                <File Id="qsiusbd.exe" Name="qsiusbd.exe">
-                    <!-- Mutual TLS only: clients without a trusted certificate are rejected by qsiusbd itself. -->
-                    <fw:FirewallException
-                        Id="qsiusbd"
-                        Name="qsiusbd"
-                        Protocol="tcp"
-                        Port="[TLS_PORT]"
-                        Profile="all"
-                        Scope="any"
-                        Description="Allow USB/IP clients to reach the QSI USB Device Host service over mutual TLS."
-                    />
-                </File>
+                <File Id="qsiusbd.exe" Name="qsiusbd.exe" />
                 <ServiceInstall
                     Type="ownProcess"
                     ErrorControl="ignore"
@@ -86,6 +75,25 @@ SPDX-License-Identifier: GPL-3.0-only
                     Part="last"
                     Value="[APPLICATIONFOLDER]"
                     />
+            </Component>
+
+            <!--
+            Optional (FIREWALL_RULE=1, a check box in the TLS dialog): an inbound Windows Firewall rule for the TLS port.
+            Off by default; where network administrators manage the firewall, they open the port instead.
+            Mutual TLS only: clients without a trusted certificate are rejected by qsiusbd itself.
+            -->
+            <Component Id="FirewallRule" Guid="BD0AB018-EAAC-4BA7-AB25-B2B45BC6FC32" Condition="FIREWALL_RULE = 1">
+                <CreateFolder />
+                <fw:FirewallException
+                    Id="qsiusbd"
+                    Name="qsiusbd"
+                    Program="[#qsiusbd.exe]"
+                    Protocol="tcp"
+                    Port="[TLS_PORT]"
+                    Profile="all"
+                    Scope="any"
+                    Description="Allow USB/IP clients to reach the QSI USB Device Host service over mutual TLS."
+                />
             </Component>
 
             <Component Id="COPYING.md">
@@ -187,7 +195,7 @@ SPDX-License-Identifier: GPL-3.0-only
 
         <!--
         TLS settings, chosen in the TLS dialog or passed on the command line (silent install):
-            msiexec /i QSIUSBD.msi /qn TLS_PORT=3241 TLS_SERVER_CERT=<thumbprint> TLS_CLIENT_CA=<thumbprint>[,<thumbprint>...] SESSION_MAX_MINUTES=10 SQL_SERVER=sqlprod01 SQL_DATABASE=usbipd [SQL_TRUST_SERVER_CERT=1] ADMIN_GROUP="CORP\QSI USB Operators"
+            msiexec /i QSIUSBD.msi /qn TLS_PORT=3241 TLS_SERVER_CERT=<thumbprint> TLS_CLIENT_CA=<thumbprint>[,<thumbprint>...] SESSION_MAX_MINUTES=10 SQL_SERVER=sqlprod01 SQL_DATABASE=usbipd [SQL_TRUST_SERVER_CERT=1] ADMIN_GROUP="CORP\QSI USB Operators" [FIREWALL_RULE=1]
         Values that are not passed are read from the existing appsettings.json (ReadTlsSettings), so a silent upgrade keeps them.
         'qsiusbd installer configure' writes and validates appsettings.json; an invalid choice fails (and rolls back) the installation.
         -->
@@ -205,6 +213,8 @@ SPDX-License-Identifier: GPL-3.0-only
         <Property Id="SQL_TRUST_SERVER_CERT" Secure="yes" />
         <!-- Windows group whose members may make changes with qsiusbd (qsiusbd:Admin:Group); created by the network administrator -->
         <Property Id="ADMIN_GROUP" Secure="yes" />
+        <!-- 1 = add an inbound Windows Firewall rule for the TLS port (component FirewallRule); empty = leave the firewall alone -->
+        <Property Id="FIREWALL_RULE" Secure="yes" />
 
         <Binary Id="UsbipdTlsCA" SourceFile="$(var.Usbipd.InstallerActions.TargetDir)Usbipd.InstallerActions.CA.dll" />
         <CustomAction Id="ReadTlsSettings" BinaryRef="UsbipdTlsCA" DllEntry="ReadTlsSettings" Execute="immediate" Return="check" />
@@ -251,6 +261,7 @@ SPDX-License-Identifier: GPL-3.0-only
     <Fragment>
         <ComponentGroup Id="qsiusbd">
             <ComponentRef Id="COPYING.md" />
+            <ComponentRef Id="FirewallRule" />
             <ComponentRef Id="appsettings.json" />
             <ComponentRef Id="qsiusbd.exe" />
             <ComponentRef Id="EventManifest.xml" />
